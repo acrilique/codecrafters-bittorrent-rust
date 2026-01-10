@@ -1,35 +1,70 @@
-use std::env;
+use clap::Parser;
+use core::fmt;
+use std::collections::HashMap;
 
-// Available if you need it!
-// use serde_bencode
+#[derive(Debug)]
+enum BencodeDecodeError {
+    ParseError,
+}
 
-#[allow(dead_code)]
-fn decode_bencoded_value(encoded_value: &str) -> serde_json::Value {
-    // If encoded_value starts with a digit, it's a number
-    if encoded_value.chars().next().unwrap().is_ascii_digit() {
-        // Example: "5:hello" -> "hello"
-        let colon_index = encoded_value.find(':').unwrap();
-        let number_string = &encoded_value[..colon_index];
-        let number = number_string.parse::<usize>().unwrap();
-        let string = &encoded_value[colon_index + 1..colon_index + 1 + number];
-        serde_json::Value::String(string.to_string())
-    } else {
-        panic!("Unhandled encoded value: {}", encoded_value)
+impl fmt::Display for BencodeDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            Self::ParseError => write!(f, "not a bencoded value"),
+        }
     }
 }
 
+enum BencodeValue {
+    String(String),
+    Integer(i64),
+    List(Vec<BencodeValue>),
+    Dictionary(HashMap<String, BencodeValue>),
+}
+
+impl fmt::Display for BencodeValue {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::String(val) => write!(f, "\"{val}\""),
+            Self::Integer(val) => write!(f, "{val}"),
+            Self::List(_) => todo!(),
+            Self::Dictionary(_) => todo!(),
+        }
+    }
+}
+
+fn decode_bencoded_value(encoded_value: &str) -> Result<BencodeValue, BencodeDecodeError> {
+    let first_char = encoded_value.chars().next().unwrap();
+
+    if first_char.is_ascii_digit()
+        && let Some(colon_index) = encoded_value.find(':')
+        && let Ok(length) = encoded_value[..colon_index].parse::<usize>()
+    {
+        let string = &encoded_value[colon_index + 1..colon_index + 1 + length];
+        return Ok(BencodeValue::String(string.to_string()));
+    } else if first_char == 'i'
+        && let Some(end_index) = encoded_value.find('e')
+        && let Ok(integer) = encoded_value[1..end_index].parse::<i64>()
+    {
+        return Ok(BencodeValue::Integer(integer));
+    }
+
+    Err(BencodeDecodeError::ParseError)
+}
+
+#[derive(Parser)]
+struct Cli {
+    command: String,
+    input: String,
+}
+
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let command = &args[1];
-
-    if command == "decode" {
-        // You can use print statements as follows for debugging, they'll be visible when running tests.
-        eprintln!("Logs from your program will appear here!");
-
-        let encoded_value = &args[2];
-        let decoded_value = decode_bencoded_value(encoded_value);
-        println!("{}", decoded_value);
-    } else {
-        println!("unknown command: {}", args[1])
+    let cli = Cli::parse();
+    match cli.command.as_str() {
+        "decode" => match decode_bencoded_value(&cli.input) {
+            Ok(decoded) => println!("{decoded}"),
+            Err(e) => eprintln!("Error while decoding: {e}"),
+        },
+        _ => println!("unknown command: {:?}", cli.command),
     }
 }
