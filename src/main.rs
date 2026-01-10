@@ -70,10 +70,13 @@ fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitT
             let mut result: Vec<BencodeValue> = vec![];
             while let Some(first) = encoded_value.first()
                 && *first != b'e'
-                && let Ok(value) = decode_bencoded_value(encoded_value)
             {
-                result.push(value);
+                match decode_bencoded_value(encoded_value) {
+                    Ok(value) => result.push(value),
+                    Err(e) => return Err(e),
+                }
             }
+            *encoded_value = &encoded_value[1..]; // advance the 'e'
             return Ok(BencodeValue::List(result));
         } else if *first_char == b'd' {
         }
