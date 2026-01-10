@@ -3,20 +3,22 @@ use core::fmt;
 use std::collections::HashMap;
 
 #[derive(Debug)]
-enum BittorrentError {
+enum BitTorrentError {
     ParseError,
+    UnexpectedEof,
 }
 
-impl fmt::Display for BittorrentError {
+impl fmt::Display for BitTorrentError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Self::ParseError => write!(f, "not a bencoded value"),
+            Self::UnexpectedEof => write!(f, "unexpected end of bencoded string"),
         }
     }
 }
 
 enum BencodeValue {
-    String(String),
+    ByteString(Vec<u8>),
     Integer(i64),
     List(Vec<BencodeValue>),
     Dictionary(HashMap<String, BencodeValue>),
@@ -25,32 +27,59 @@ enum BencodeValue {
 impl fmt::Display for BencodeValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::String(val) => write!(f, "\"{val}\""),
+            Self::ByteString(val) => write!(f, "\"{}\"", String::from_utf8_lossy(val)),
             Self::Integer(val) => write!(f, "{val}"),
-            Self::List(_) => todo!(),
+            Self::List(val) => {
+                write!(f, "[")?;
+                for (index, value) in val.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "{value}")?;
+                }
+                write!(f, "]")
+            }
             Self::Dictionary(_) => todo!(),
         }
     }
 }
 
-fn decode_bencoded_value(encoded_value: &str) -> Result<BencodeValue, BittorrentError> {
-    let first_char = encoded_value.chars().next().unwrap();
-
-    if first_char.is_ascii_digit()
-        && let Some(colon_index) = encoded_value.find(':')
-        && let Ok(length) = encoded_value[..colon_index].parse::<usize>()
-    {
-        return Ok(BencodeValue::String(
-            encoded_value[colon_index + 1..colon_index + 1 + length].to_string(),
-        ));
-    } else if first_char == 'i'
-        && let Some(end_index) = encoded_value.find('e')
-        && let Ok(integer) = encoded_value[1..end_index].parse::<i64>()
-    {
-        return Ok(BencodeValue::Integer(integer));
+fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
+    if let Some(first_char) = encoded_value.first() {
+        if first_char.is_ascii_digit()
+            && let Some(colon_index) = encoded_value.iter().position(|&v| v == b':')
+            && let Ok(string) = str::from_utf8(&encoded_value[..colon_index])
+            && let Ok(length) = string.parse::<usize>()
+        {
+            let required_length = colon_index + 1 + length;
+            if encoded_value.len() < required_length {
+                return Err(BitTorrentError::UnexpectedEof);
+            }
+            let result = encoded_value[colon_index + 1..required_length].to_vec();
+            *encoded_value = &encoded_value[required_length..];
+            return Ok(BencodeValue::ByteString(result));
+        } else if *first_char == b'i'
+            && let Some(end_index) = encoded_value.iter().position(|&v| v == b'e')
+            && let Ok(string) = str::from_utf8(&encoded_value[1..end_index])
+            && let Ok(integer) = string.parse::<i64>()
+        {
+            *encoded_value = &encoded_value[end_index + 1..];
+            return Ok(BencodeValue::Integer(integer));
+        } else if *first_char == b'l' {
+            *encoded_value = &encoded_value[1..];
+            let mut result: Vec<BencodeValue> = vec![];
+            while let Some(first) = encoded_value.first()
+                && *first != b'e'
+                && let Ok(value) = decode_bencoded_value(encoded_value)
+            {
+                result.push(value);
+            }
+            return Ok(BencodeValue::List(result));
+        } else if *first_char == b'd' {
+        }
     }
 
-    Err(BittorrentError::ParseError)
+    Err(BitTorrentError::ParseError)
 }
 
 #[derive(Parser)]
@@ -62,7 +91,7 @@ struct Cli {
 fn main() {
     let cli = Cli::parse();
     match cli.command.as_str() {
-        "decode" => match decode_bencoded_value(&cli.input) {
+        "decode" => match decode_bencoded_value(&mut cli.input.as_bytes()) {
             Ok(decoded) => println!("{decoded}"),
             Err(e) => eprintln!("Error while decoding: {e}"),
         },
