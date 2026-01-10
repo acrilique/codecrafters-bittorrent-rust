@@ -3,11 +3,11 @@ use core::fmt;
 use std::collections::HashMap;
 
 #[derive(Debug)]
-enum BencodeDecodeError {
+enum BittorrentError {
     ParseError,
 }
 
-impl fmt::Display for BencodeDecodeError {
+impl fmt::Display for BittorrentError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Self::ParseError => write!(f, "not a bencoded value"),
@@ -33,15 +33,16 @@ impl fmt::Display for BencodeValue {
     }
 }
 
-fn decode_bencoded_value(encoded_value: &str) -> Result<BencodeValue, BencodeDecodeError> {
+fn decode_bencoded_value(encoded_value: &str) -> Result<BencodeValue, BittorrentError> {
     let first_char = encoded_value.chars().next().unwrap();
 
     if first_char.is_ascii_digit()
         && let Some(colon_index) = encoded_value.find(':')
         && let Ok(length) = encoded_value[..colon_index].parse::<usize>()
     {
-        let string = &encoded_value[colon_index + 1..colon_index + 1 + length];
-        return Ok(BencodeValue::String(string.to_string()));
+        return Ok(BencodeValue::String(
+            encoded_value[colon_index + 1..colon_index + 1 + length].to_string(),
+        ));
     } else if first_char == 'i'
         && let Some(end_index) = encoded_value.find('e')
         && let Ok(integer) = encoded_value[1..end_index].parse::<i64>()
@@ -49,7 +50,7 @@ fn decode_bencoded_value(encoded_value: &str) -> Result<BencodeValue, BencodeDec
         return Ok(BencodeValue::Integer(integer));
     }
 
-    Err(BencodeDecodeError::ParseError)
+    Err(BittorrentError::ParseError)
 }
 
 #[derive(Parser)]
