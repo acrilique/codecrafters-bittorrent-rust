@@ -13,8 +13,8 @@ pub struct ParsedTorrent {
 pub struct TorrentInfo {
     pub length: i64,
     name: String,
-    piece_length: i64,
-    pieces: Vec<u8>,
+    pub piece_length: i64,
+    pub pieces: Vec<u8>,
 }
 
 impl TryFrom<&BencodeValue> for TorrentInfo {

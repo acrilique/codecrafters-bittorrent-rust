@@ -55,11 +55,17 @@ fn main() {
         Command::Info { path } => match parse_torrent_file(path) {
             Ok(parsed) => {
                 println!(
-                    "Tracker URL: {}\nLength: {}\nInfo Hash: {:x}",
+                    "Tracker URL: {}\nLength: {}\nInfo Hash: {:x}\nPiece Length: {}\nPiece Hashes: ",
                     parsed.tracker_url,
                     parsed.info.length,
-                    Sha1::digest(encode_bencode(&parsed.info_dict))
-                )
+                    Sha1::digest(encode_bencode(&parsed.info_dict)),
+                    parsed.info.piece_length,
+                );
+                parsed
+                    .info
+                    .pieces
+                    .chunks(20)
+                    .for_each(|p| println!("{}", hex::encode(p)));
             }
             Err(e) => eprintln!("Error parsing torrent file: {e}"),
         },
