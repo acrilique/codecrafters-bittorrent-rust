@@ -1,6 +1,6 @@
 use clap::Parser;
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 enum BitTorrentError {
@@ -21,7 +21,7 @@ enum BencodeValue {
     ByteString(Vec<u8>),
     Integer(i64),
     List(Vec<BencodeValue>),
-    Dictionary(HashMap<Vec<u8>, BencodeValue>),
+    Dictionary(BTreeMap<Vec<u8>, BencodeValue>),
 }
 
 impl fmt::Display for BencodeValue {
@@ -89,7 +89,7 @@ fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitT
             return Ok(BencodeValue::List(result));
         } else if *first_char == b'd' {
             *encoded_value = &encoded_value[1..]; // advance the 'd'
-            let mut result: HashMap<Vec<u8>, BencodeValue> = HashMap::new();
+            let mut result: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
 
             while let Some(first) = encoded_value.first()
                 && *first != b'e'
