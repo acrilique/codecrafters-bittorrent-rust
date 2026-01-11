@@ -1,7 +1,8 @@
 [package]
 name = "codecrafters-bittorrent"
+description = "A bittorrent implementation for the codecrafters bittorrent challenge"
 version = "0.1.0"
-authors = ["Codecrafters <hello@codecrafters.io>"]
+authors = ["Lluc Simo Margalef <lluc.simo@protonmail.com>"]
 edition = "2024"
 
 [dependencies]

@@ -25,6 +25,7 @@ pub enum BitTorrentError {
 }
 
 #[derive(Parser)]
+#[command(version, about, author)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -32,8 +33,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    Decode { input: String },
-    Info { path: PathBuf },
+    /// Decode a bencoded value and print the result
+    Decode {
+        /// Bencoded string of bytes
+        input: String,
+    },
+    /// Print information of a .torrent file
+    Info {
+        /// Torrent file to be deserialized
+        path: PathBuf,
+    },
 }
 
 fn main() {
