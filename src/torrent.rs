@@ -1,6 +1,7 @@
 use crate::BitTorrentError;
-use crate::bencode::{BencodeValue, decode_bencode};
+use crate::bencode::{BencodeValue, decode_bencode, encode_bencode};
 
+use sha1::{Digest, Sha1};
 use std::fs;
 use std::path::PathBuf;
 
@@ -8,6 +9,12 @@ pub struct ParsedTorrent {
     pub tracker_url: String,
     pub info: TorrentInfo,
     pub info_dict: BencodeValue,
+}
+
+impl ParsedTorrent {
+    pub fn info_hash(&self) -> Vec<u8> {
+        Sha1::digest(encode_bencode(&self.info_dict)).to_vec()
+    }
 }
 
 pub struct TorrentInfo {
