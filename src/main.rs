@@ -54,66 +54,100 @@ impl fmt::Display for BencodeValue {
 }
 
 fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
-    if let Some(first_char) = encoded_value.first() {
-        if first_char.is_ascii_digit()
-            && let Some(colon_index) = encoded_value.iter().position(|&v| v == b':')
-            && let Ok(string) = str::from_utf8(&encoded_value[..colon_index])
-            && let Ok(length) = string.parse::<usize>()
-        {
-            let required_length = colon_index + 1 + length;
-            if encoded_value.len() < required_length {
-                return Err(BitTorrentError::UnexpectedEof);
-            }
-            let result = encoded_value[colon_index + 1..required_length].to_vec();
-            *encoded_value = &encoded_value[required_length..];
-            return Ok(BencodeValue::ByteString(result));
-        } else if *first_char == b'i'
-            && let Some(end_index) = encoded_value.iter().position(|&v| v == b'e')
-            && let Ok(string) = str::from_utf8(&encoded_value[1..end_index])
-            && let Ok(integer) = string.parse::<i64>()
-        {
-            *encoded_value = &encoded_value[end_index + 1..];
-            return Ok(BencodeValue::Integer(integer));
-        } else if *first_char == b'l' {
-            *encoded_value = &encoded_value[1..]; // advance the 'l'
-            let mut result: Vec<BencodeValue> = vec![];
-            while let Some(first) = encoded_value.first()
-                && *first != b'e'
-            {
-                match decode_bencoded_value(encoded_value) {
-                    Ok(value) => result.push(value),
-                    Err(e) => return Err(e),
-                }
-            }
-            *encoded_value = &encoded_value[1..]; // advance the 'e'
-            return Ok(BencodeValue::List(result));
-        } else if *first_char == b'd' {
-            *encoded_value = &encoded_value[1..]; // advance the 'd'
-            let mut result: BTreeMap<Vec<u8>, BencodeValue> = BTreeMap::new();
+    let first_char = *encoded_value
+        .first()
+        .ok_or(BitTorrentError::UnexpectedEof)?;
 
-            while let Some(first) = encoded_value.first()
-                && *first != b'e'
-            {
-                let key: Vec<u8>;
+    match first_char {
+        b'i' => decode_int(encoded_value),
+        b'l' => decode_list(encoded_value),
+        b'd' => decode_dict(encoded_value),
+        b'0'..=b'9' => decode_string(encoded_value),
+        _ => Err(BitTorrentError::ParseError),
+    }
+}
 
-                match decode_bencoded_value(encoded_value) {
-                    Ok(k) => match k {
-                        BencodeValue::ByteString(k) => key = k,
-                        _ => return Err(BitTorrentError::ParseError),
-                    },
-                    Err(e) => return Err(e),
-                }
+fn decode_int(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
+    *encoded_value = &encoded_value[1..]; // skip 'i'
 
-                let value: BencodeValue = decode_bencoded_value(encoded_value)?;
-                result.insert(key, value);
-            }
+    let end_index = encoded_value
+        .iter()
+        .position(|&v| v == b'e')
+        .ok_or(BitTorrentError::UnexpectedEof)?;
 
-            *encoded_value = &encoded_value[1..]; // advance the 'e'
-            return Ok(BencodeValue::Dictionary(result));
-        }
+    let num_str =
+        str::from_utf8(&encoded_value[..end_index]).map_err(|_| BitTorrentError::ParseError)?;
+
+    let number = num_str
+        .parse::<i64>()
+        .map_err(|_| BitTorrentError::ParseError)?;
+
+    *encoded_value = &encoded_value[end_index + 1..]; // skip 'e'
+    Ok(BencodeValue::Integer(number))
+}
+
+fn decode_string(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
+    let colon_index = encoded_value
+        .iter()
+        .position(|&v| v == b':')
+        .ok_or(BitTorrentError::UnexpectedEof)?;
+
+    let len_str =
+        str::from_utf8(&encoded_value[..colon_index]).map_err(|_| BitTorrentError::ParseError)?;
+
+    let length = len_str
+        .parse::<usize>()
+        .map_err(|_| BitTorrentError::ParseError)?;
+
+    let start_of_data = colon_index + 1;
+    let end_of_data = start_of_data + length;
+
+    if encoded_value.len() < end_of_data {
+        return Err(BitTorrentError::UnexpectedEof);
     }
 
-    Err(BitTorrentError::ParseError)
+    let data = encoded_value[start_of_data..end_of_data].to_vec();
+    *encoded_value = &encoded_value[end_of_data..]; // advance past data
+
+    Ok(BencodeValue::ByteString(data))
+}
+
+fn decode_list(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
+    *encoded_value = &encoded_value[1..]; // skip 'l'
+    let mut list = Vec::new();
+
+    while let Some(&char) = encoded_value.first() {
+        if char == b'e' {
+            *encoded_value = &encoded_value[1..]; // skip 'e'
+            return Ok(BencodeValue::List(list));
+        }
+        list.push(decode_bencoded_value(encoded_value)?);
+    }
+
+    Err(BitTorrentError::UnexpectedEof)
+}
+
+fn decode_dict(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
+    *encoded_value = &encoded_value[1..]; // skip 'd'
+    let mut dict = BTreeMap::new();
+
+    while let Some(&char) = encoded_value.first() {
+        if char == b'e' {
+            *encoded_value = &encoded_value[1..]; // skip 'e'
+            return Ok(BencodeValue::Dictionary(dict));
+        }
+
+        // Keys must be strings
+        let key = match decode_bencoded_value(encoded_value)? {
+            BencodeValue::ByteString(k) => k,
+            _ => return Err(BitTorrentError::ParseError),
+        };
+
+        let value = decode_bencoded_value(encoded_value)?;
+        dict.insert(key, value);
+    }
+
+    Err(BitTorrentError::UnexpectedEof)
 }
 
 #[derive(Parser)]
