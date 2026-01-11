@@ -40,7 +40,48 @@ impl fmt::Display for BencodeValue {
     }
 }
 
-pub fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
+pub fn encode_bencode(value: &BencodeValue) -> Vec<u8> {
+    match value {
+        BencodeValue::ByteString(v) => encode_string(v),
+        BencodeValue::Integer(v) => encode_int(*v),
+        BencodeValue::List(v) => encode_list(v),
+        BencodeValue::Dictionary(v) => encode_dict(v),
+    }
+}
+
+fn encode_int(int: i64) -> Vec<u8> {
+    format!("i{}e", int).into_bytes()
+}
+
+fn encode_string(string: &[u8]) -> Vec<u8> {
+    let mut result: Vec<u8> = vec![];
+    result.extend_from_slice(format!("{}:", string.len()).as_bytes());
+    result.extend_from_slice(string);
+    result
+}
+
+fn encode_list(list: &[BencodeValue]) -> Vec<u8> {
+    let mut result: Vec<u8> = vec![];
+    result.push(b'l');
+    for element in list {
+        result.append(&mut encode_bencode(element));
+    }
+    result.push(b'e');
+    result
+}
+
+fn encode_dict(dict: &BTreeMap<Vec<u8>, BencodeValue>) -> Vec<u8> {
+    let mut result: Vec<u8> = vec![];
+    result.push(b'd');
+    for (key, value) in dict {
+        result.append(&mut encode_string(key.as_slice()));
+        result.append(&mut encode_bencode(value));
+    }
+    result.push(b'e');
+    result
+}
+
+pub fn decode_bencode(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {
     let first_char = *encoded_value
         .first()
         .ok_or(BitTorrentError::UnexpectedEof)?;
@@ -108,7 +149,7 @@ fn decode_list(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentErro
             *encoded_value = &encoded_value[1..]; // skip 'e'
             return Ok(BencodeValue::List(list));
         }
-        list.push(decode_bencoded_value(encoded_value)?);
+        list.push(decode_bencode(encoded_value)?);
     }
 
     Err(BitTorrentError::UnexpectedEof)
@@ -125,12 +166,12 @@ fn decode_dict(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentErro
         }
 
         // Keys must be strings
-        let key = match decode_bencoded_value(encoded_value)? {
+        let key = match decode_bencode(encoded_value)? {
             BencodeValue::ByteString(k) => k,
             _ => return Err(BitTorrentError::ParseError),
         };
 
-        let value = decode_bencoded_value(encoded_value)?;
+        let value = decode_bencode(encoded_value)?;
         dict.insert(key, value);
     }
 
