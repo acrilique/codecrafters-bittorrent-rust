@@ -21,7 +21,7 @@ enum BencodeValue {
     ByteString(Vec<u8>),
     Integer(i64),
     List(Vec<BencodeValue>),
-    Dictionary(HashMap<String, BencodeValue>),
+    Dictionary(HashMap<Vec<u8>, BencodeValue>),
 }
 
 impl fmt::Display for BencodeValue {
@@ -31,15 +31,24 @@ impl fmt::Display for BencodeValue {
             Self::Integer(val) => write!(f, "{val}"),
             Self::List(val) => {
                 write!(f, "[")?;
-                for (index, value) in val.iter().enumerate() {
+                for (index, item) in val.iter().enumerate() {
                     if index > 0 {
                         write!(f, ",")?;
                     }
-                    write!(f, "{value}")?;
+                    write!(f, "{item}")?;
                 }
                 write!(f, "]")
             }
-            Self::Dictionary(_) => todo!(),
+            Self::Dictionary(val) => {
+                write!(f, "{{")?;
+                for (index, (key, value)) in val.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "\"{}\":{value}", String::from_utf8_lossy(key))?;
+                }
+                write!(f, "}}")
+            }
         }
     }
 }
@@ -66,7 +75,7 @@ fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitT
             *encoded_value = &encoded_value[end_index + 1..];
             return Ok(BencodeValue::Integer(integer));
         } else if *first_char == b'l' {
-            *encoded_value = &encoded_value[1..];
+            *encoded_value = &encoded_value[1..]; // advance the 'l'
             let mut result: Vec<BencodeValue> = vec![];
             while let Some(first) = encoded_value.first()
                 && *first != b'e'
@@ -79,6 +88,28 @@ fn decode_bencoded_value(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitT
             *encoded_value = &encoded_value[1..]; // advance the 'e'
             return Ok(BencodeValue::List(result));
         } else if *first_char == b'd' {
+            *encoded_value = &encoded_value[1..]; // advance the 'd'
+            let mut result: HashMap<Vec<u8>, BencodeValue> = HashMap::new();
+
+            while let Some(first) = encoded_value.first()
+                && *first != b'e'
+            {
+                let key: Vec<u8>;
+
+                match decode_bencoded_value(encoded_value) {
+                    Ok(k) => match k {
+                        BencodeValue::ByteString(k) => key = k,
+                        _ => return Err(BitTorrentError::ParseError),
+                    },
+                    Err(e) => return Err(e),
+                }
+
+                let value: BencodeValue = decode_bencoded_value(encoded_value)?;
+                result.insert(key, value);
+            }
+
+            *encoded_value = &encoded_value[1..]; // advance the 'e'
+            return Ok(BencodeValue::Dictionary(result));
         }
     }
 
