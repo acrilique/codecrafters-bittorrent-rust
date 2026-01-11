@@ -6,7 +6,7 @@ use clap::Parser;
 use std::{fs, path::PathBuf};
 use thiserror::Error;
 
-#[derive(Debug, Error)] // Added Error derive
+#[derive(Debug, Error)]
 enum BitTorrentError {
     #[error("not a bencoded value")]
     ParseError,
