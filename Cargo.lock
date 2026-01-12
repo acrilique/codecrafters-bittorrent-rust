@@ -198,6 +198,7 @@ dependencies = [
  "bytes",
  "clap",
  "hex",
+ "rand",
  "reqwest",
  "sha1",
  "thiserror 2.0.17",
