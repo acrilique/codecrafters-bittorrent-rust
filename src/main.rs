@@ -200,6 +200,104 @@ async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), Box<dyn Err
     Ok(())
 }
 
+async fn download_piece(
+    stream: &mut TcpStream,
+    piece_index: u32,
+    piece_length: u32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    const BLOCK_SIZE: u32 = 16384; // 16 KiB
+    const PIPELINE_SIZE: usize = 5;
+
+    // Pre-calculate all blocks needed for this piece
+    let mut pending_requests: VecDeque<(u32, u32)> = VecDeque::new(); // (offset, length)
+    let mut offset: u32 = 0;
+    while offset < piece_length {
+        let req_length = std::cmp::min(BLOCK_SIZE, piece_length - offset);
+        pending_requests.push_back((offset, req_length));
+        offset += req_length;
+    }
+
+    let mut outstanding: HashSet<u32> = HashSet::new(); // tracks begin offsets in flight
+    let mut received_blocks: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut len_buf = [0u8; 4];
+
+    // Send initial burst of requests (up to PIPELINE_SIZE)
+    while outstanding.len() < PIPELINE_SIZE && !pending_requests.is_empty() {
+        let (begin, length) = pending_requests.pop_front().unwrap();
+        let request_message = PeerMessage::Request {
+            index: piece_index,
+            begin,
+            length,
+        }
+        .to_bytes();
+        stream.write_all(&request_message).await?;
+        outstanding.insert(begin);
+    }
+
+    // Receive responses and keep pipeline full
+    while !outstanding.is_empty() {
+        stream.read_exact(&mut len_buf).await?;
+        let msg_len = u32::from_be_bytes(len_buf) as usize;
+
+        // Handle keep-alive messages (length 0)
+        if msg_len == 0 {
+            continue;
+        }
+
+        let mut buf = vec![0u8; msg_len];
+        stream.read_exact(&mut buf).await?;
+
+        let received = PeerMessage::from_bytes(&buf)?;
+        match received {
+            PeerMessage::Piece {
+                index,
+                begin,
+                block,
+            } => {
+                if index != piece_index {
+                    return Err("Received piece for wrong index".into());
+                }
+                if !outstanding.remove(&begin) {
+                    return Err("Received unexpected block".into());
+                }
+                received_blocks.insert(begin, block);
+
+                // Immediately send next request to keep pipeline full
+                if let Some((next_begin, next_length)) = pending_requests.pop_front() {
+                    let request_message = PeerMessage::Request {
+                        index: piece_index,
+                        begin: next_begin,
+                        length: next_length,
+                    }
+                    .to_bytes();
+                    stream.write_all(&request_message).await?;
+                    outstanding.insert(next_begin);
+                }
+            }
+            PeerMessage::Choke => {
+                return Err("Peer choked us during download".into());
+            }
+            _ => {
+                // Ignore other messages (e.g., Have, Bitfield updates) and continue
+                continue;
+            }
+        }
+    }
+
+    // Reassemble piece data in correct order
+    let mut piece_data = Vec::with_capacity(piece_length as usize);
+    offset = 0;
+    while offset < piece_length {
+        let block = received_blocks
+            .remove(&offset)
+            .ok_or("Missing block during reassembly")?;
+        offset += block.len() as u32;
+        piece_data.extend(block);
+    }
+
+    Ok(piece_data)
+}
+
 async fn handle_download_piece(
     output: Option<PathBuf>,
     path: PathBuf,
@@ -210,8 +308,8 @@ async fn handle_download_piece(
         .info_hash()
         .try_into()
         .expect("Hash must be 20 bytes");
-    let pieces = &parsed.info.pieces.chunks(20).count();
-    if piece_index as usize >= *pieces {
+    let num_pieces = parsed.info.pieces.chunks(20).count();
+    if piece_index as usize >= num_pieces {
         return Err("Piece index out of bounds".into());
     }
 
@@ -244,83 +342,22 @@ async fn handle_download_piece(
         return Err("Expected Unchoke message after Interested".into());
     }
 
-    let piece_length: u32 = parsed.info.piece_length as u32;
-    let block_size: u32 = 16384; // 16 KiB
-    const PIPELINE_SIZE: usize = 5;
-
-    // Pre-calculate all blocks needed for this piece
-    let mut pending_requests: VecDeque<(u32, u32)> = VecDeque::new(); // (offset, length)
-    let mut offset: u32 = 0;
-    while offset < piece_length {
-        let req_length = std::cmp::min(block_size, piece_length - offset);
-        pending_requests.push_back((offset, req_length));
-        offset += req_length;
-    }
-
-    let mut outstanding: HashSet<u32> = HashSet::new(); // tracks begin offsets in flight
-    let mut received_blocks: HashMap<u32, Vec<u8>> = HashMap::new();
-
-    // Send initial burst of requests (up to PIPELINE_SIZE)
-    while outstanding.len() < PIPELINE_SIZE && !pending_requests.is_empty() {
-        let (begin, length) = pending_requests.pop_front().unwrap();
-        let request_message = PeerMessage::Request {
-            index: piece_index,
-            begin,
-            length,
-        }
-        .to_bytes();
-        stream.write_all(&request_message).await?;
-        outstanding.insert(begin);
-    }
-
-    // Receive responses and keep pipeline full
-    while !outstanding.is_empty() {
-        stream.read_exact(&mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; msg_len];
-        stream.read_exact(&mut buf).await?;
-
-        let received = PeerMessage::from_bytes(&buf)?;
-        if let PeerMessage::Piece {
-            index,
-            begin,
-            block,
-        } = received
-        {
-            if index != piece_index {
-                return Err("Received piece for wrong index".into());
-            }
-            if !outstanding.remove(&begin) {
-                return Err("Received unexpected block".into());
-            }
-            received_blocks.insert(begin, block);
-
-            // Immediately send next request to keep pipeline full
-            if let Some((next_begin, next_length)) = pending_requests.pop_front() {
-                let request_message = PeerMessage::Request {
-                    index: piece_index,
-                    begin: next_begin,
-                    length: next_length,
-                }
-                .to_bytes();
-                stream.write_all(&request_message).await?;
-                outstanding.insert(next_begin);
-            }
+    // Calculate actual piece length (last piece may be smaller)
+    let total_length = parsed.info.length as u32;
+    let nominal_piece_length = parsed.info.piece_length as u32;
+    let piece_length = if piece_index == num_pieces as u32 - 1 {
+        // Last piece: may be smaller
+        let remaining = total_length % nominal_piece_length;
+        if remaining == 0 {
+            nominal_piece_length
         } else {
-            return Err("Expected Piece message in response to Request".into());
+            remaining
         }
-    }
+    } else {
+        nominal_piece_length
+    };
 
-    // Reassemble piece data in correct order
-    let mut piece_data = Vec::with_capacity(piece_length as usize);
-    offset = 0;
-    while offset < piece_length {
-        let block = received_blocks
-            .remove(&offset)
-            .ok_or("Missing block during reassembly")?;
-        offset += block.len() as u32;
-        piece_data.extend(block);
-    }
+    let piece_data = download_piece(&mut stream, piece_index, piece_length).await?;
 
     if let Some(output_path) = output {
         tokio::fs::write(output_path, &piece_data).await?;
