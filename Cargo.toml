@@ -11,10 +11,11 @@ clap = { version = "4.0.32", features = ["derive"]}                # creating a 
 hex = "0.4.3"
 iref = "3.2.2"
 rand = "0.9.2"
-reqwest = { version = "0.13.1", features = ["json", "blocking"] } # http requests                                       # for url encoding
+reqwest = { version = "0.13.1", features = ["json", "blocking"] } # http requests
 sha1 = "0.10.1"                                                    # hashing
 thiserror = "2.0.17"                                               # error handling
 tokio = { version = "1.49.0", features = ["full"] }                # async http requests
+urlencoding = "2.1"                                                # url encoding/decoding
 
 [lints.clippy]
 all = "warn"

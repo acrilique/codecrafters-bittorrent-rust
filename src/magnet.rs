@@ -41,7 +41,8 @@ pub fn parse_magnet_uri(uri: &str) -> Result<ParsedMagnet, Box<dyn std::error::E
             }
             "tr" => {
                 if let Some(v) = value {
-                    trackers.push(v.to_string());
+                    let decoded = urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v));
+                    trackers.push(decoded.into_owned());
                 }
             }
             _ => {}

@@ -494,7 +494,7 @@ pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Er
     // TODO: Generate a peer_id at startup for download commands.
     let url_params = format!(
         "?info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left={}&compact=1",
-        urlencode_bytes(&parsed.info_hash()),
+        urlencoding::encode_binary(&parsed.info_hash()),
         "00112233445566778899", // Fixed 20-byte Peer ID for now
         parsed.info.length
     );
@@ -886,6 +886,4 @@ pub async fn peer_worker(
     }
 }
 
-fn urlencode_bytes(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("%{:02x}", b)).collect()
-}
+
