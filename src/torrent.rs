@@ -496,14 +496,13 @@ pub async fn get_peers_from_tracker(
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let client = Client::new();
 
-    // Generate a random 20-byte peer ID (prefixed with "-RS0001-" for identification)
+    // Generate a random 20-byte peer ID
     let peer_id_bytes: [u8; 20] = rand::rng().random();
-    let peer_id_hex = hex::encode(&peer_id_bytes);
 
     let url_params = format!(
         "?info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left={}&compact=1",
         urlencoding::encode_binary(info_hash),
-        peer_id_hex,
+        urlencoding::encode_binary(&peer_id_bytes),
         left
     );
 
