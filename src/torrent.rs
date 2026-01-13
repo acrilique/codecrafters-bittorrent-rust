@@ -6,7 +6,7 @@ use rand::Rng;
 use reqwest::Client;
 use sha1::{Digest, Sha1};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     error::Error,
     fs,
     path::PathBuf,
@@ -26,6 +26,20 @@ pub const BLOCK_SIZE: u32 = 16384;
 pub const PIPELINE_SIZE: usize = 5;
 /// Maximum peer message length to prevent malicious allocations (1 MiB)
 const MAX_MSG_LEN: usize = 1 << 20;
+
+/// Extension message ID for BEP 10
+const EXTENSION_MESSAGE_ID: u8 = 20;
+/// Extension handshake ID (always 0)
+const EXTENSION_HANDSHAKE_ID: u8 = 0;
+
+/// Result of an extension handshake with a peer
+#[derive(Debug)]
+pub struct ExtensionHandshakeResult {
+    /// The peer's ut_metadata extension ID (if supported)
+    pub ut_metadata_id: Option<u8>,
+    /// The metadata size reported by the peer (if available)
+    pub metadata_size: Option<u64>,
+}
 
 pub struct ParsedTorrent {
     pub tracker_url: String,
@@ -784,6 +798,7 @@ impl PeerSession {
     }
 
     /// Returns a mutable reference to the underlying stream.
+    #[allow(dead_code)]
     pub fn stream_mut(&mut self) -> &mut TcpStream {
         &mut self.stream
     }
@@ -899,6 +914,125 @@ impl PeerSession {
         }
 
         Ok(piece_data)
+    }
+
+    /// Reads a raw message from the stream (length prefix + payload).
+    /// Returns None for keep-alive messages.
+    pub async fn read_raw_message(
+        &mut self,
+    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        let mut len_buf = [0u8; 4];
+        self.stream.read_exact(&mut len_buf).await?;
+        let msg_len = u32::from_be_bytes(len_buf) as usize;
+
+        if msg_len == 0 {
+            return Ok(None); // Keep-alive
+        }
+
+        if msg_len > MAX_MSG_LEN {
+            return Err(
+                format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
+            );
+        }
+
+        let mut buf = vec![0u8; msg_len];
+        self.stream.read_exact(&mut buf).await?;
+        Ok(Some(buf))
+    }
+
+    /// Sends an extension message.
+    pub async fn send_extension_message(
+        &mut self,
+        ext_msg_id: u8,
+        payload: &[u8],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let msg_len = (2 + payload.len()) as u32;
+        let mut msg = msg_len.to_be_bytes().to_vec();
+        msg.push(EXTENSION_MESSAGE_ID);
+        msg.push(ext_msg_id);
+        msg.extend(payload);
+        self.stream.write_all(&msg).await?;
+        Ok(())
+    }
+
+    /// Performs the extension handshake (BEP 10).
+    /// Returns the peer's extension capabilities.
+    pub async fn extension_handshake(
+        &mut self,
+    ) -> Result<ExtensionHandshakeResult, Box<dyn Error + Send + Sync>> {
+        // Build extension handshake payload: {"m": {"ut_metadata": 1}}
+        let mut m_dict = BTreeMap::new();
+        m_dict.insert(b"ut_metadata".to_vec(), BencodeValue::Integer(1));
+
+        let mut ext_handshake = BTreeMap::new();
+        ext_handshake.insert(b"m".to_vec(), BencodeValue::Dictionary(m_dict));
+
+        let payload = encode_bencode(&BencodeValue::Dictionary(ext_handshake));
+
+        // Send extension handshake (ext_msg_id = 0)
+        self.send_extension_message(EXTENSION_HANDSHAKE_ID, &payload)
+            .await?;
+
+        // Read messages until we get the extension handshake response
+        loop {
+            let Some(msg_buf) = self.read_raw_message().await? else {
+                continue; // Skip keep-alive
+            };
+
+            // Check if it's an extension message (ID 20) with handshake (ext ID 0)
+            if msg_buf.len() >= 2
+                && msg_buf[0] == EXTENSION_MESSAGE_ID
+                && msg_buf[1] == EXTENSION_HANDSHAKE_ID
+            {
+                // Parse the bencoded dictionary
+                let mut payload_slice: &[u8] = &msg_buf[2..];
+                let ext_dict = decode_bencode(&mut payload_slice)?;
+
+                let mut result = ExtensionHandshakeResult {
+                    ut_metadata_id: None,
+                    metadata_size: None,
+                };
+
+                if let BencodeValue::Dictionary(dict) = ext_dict {
+                    // Extract the peer's ut_metadata extension ID
+                    if let Some(BencodeValue::Dictionary(m_dict)) = dict.get(&b"m".to_vec()) {
+                        if let Some(BencodeValue::Integer(ut_metadata_id)) =
+                            m_dict.get(&b"ut_metadata".to_vec())
+                        {
+                            result.ut_metadata_id = Some(*ut_metadata_id as u8);
+                        }
+                    }
+                    // Extract metadata_size if present
+                    if let Some(BencodeValue::Integer(size)) = dict.get(&b"metadata_size".to_vec())
+                    {
+                        result.metadata_size = Some(*size as u64);
+                    }
+                }
+
+                return Ok(result);
+            }
+            // Other message types (like bitfield), skip and continue
+        }
+    }
+
+    /// Sends a metadata request message for a specific piece.
+    pub async fn send_metadata_request(
+        &mut self,
+        peer_metadata_id: u8,
+        piece: u32,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        // Build the bencoded dictionary: {'msg_type': 0, 'piece': <piece>}
+        let mut request_dict = BTreeMap::new();
+        request_dict.insert(b"msg_type".to_vec(), BencodeValue::Integer(0)); // 0 = request
+        request_dict.insert(b"piece".to_vec(), BencodeValue::Integer(piece as i64));
+
+        let payload = encode_bencode(&BencodeValue::Dictionary(request_dict));
+
+        // Send extension message with peer's metadata extension ID
+        self.send_extension_message(peer_metadata_id, &payload)
+            .await?;
+
+        Ok(())
     }
 }
 

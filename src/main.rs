@@ -1,14 +1,11 @@
 mod bencode;
 mod torrent;
 
-use bencode::{BencodeValue, decode_bencode, encode_bencode};
+use bencode::decode_bencode;
 use torrent::{
     ParsedMagnet, ParsedTorrent, PeerSession, PeerWorkerContext, SharedDownloadContext,
     get_peers_from_tracker, peer_worker,
 };
-
-use std::collections::BTreeMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
@@ -89,6 +86,12 @@ enum Command {
     /// Perform the peer handshake using a magnet URI
     #[command(name = "magnet_handshake")]
     MagnetHandshake {
+        /// Magnet URI string
+        uri: String,
+    },
+    /// Fetch torrent metadata from a magnet URI
+    #[command(name = "magnet_info")]
+    MagnetInfo {
         /// Magnet URI string
         uri: String,
     },
@@ -431,63 +434,68 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
     let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
 
     if supports_extensions {
-        // Build extension handshake payload: {"m": {"ut_metadata": 1}}
-        let mut m_dict = BTreeMap::new();
-        m_dict.insert(b"ut_metadata".to_vec(), BencodeValue::Integer(1));
+        let ext_result = session
+            .extension_handshake()
+            .await
+            .map_err(|e| -> Box<dyn Error> { e })?;
 
-        let mut ext_handshake = BTreeMap::new();
-        ext_handshake.insert(b"m".to_vec(), BencodeValue::Dictionary(m_dict));
-
-        let payload = encode_bencode(&BencodeValue::Dictionary(ext_handshake));
-
-        // Extension message: length (4 bytes) + msg_id (20) + ext_msg_id (0 for handshake) + payload
-        let msg_len = (2 + payload.len()) as u32;
-        let mut ext_msg = msg_len.to_be_bytes().to_vec();
-        ext_msg.push(20); // Extension message ID
-        ext_msg.push(0); // Extension handshake ID
-        ext_msg.extend(&payload);
-
-        session.stream_mut().write_all(&ext_msg).await?;
-
-        // Read messages until we get the extension handshake response
-        loop {
-            let mut len_buf = [0u8; 4];
-            session.stream_mut().read_exact(&mut len_buf).await?;
-            let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-            if msg_len == 0 {
-                // Keep-alive message, skip
-                continue;
-            }
-
-            let mut msg_buf = vec![0u8; msg_len];
-            session.stream_mut().read_exact(&mut msg_buf).await?;
-
-            // Check if it's an extension message (ID 20) with handshake (ext ID 0)
-            if msg_buf.len() >= 2 && msg_buf[0] == 20 && msg_buf[1] == 0 {
-                // Parse the bencoded dictionary
-                let mut payload_slice: &[u8] = &msg_buf[2..];
-                let ext_dict = decode_bencode(&mut payload_slice)?;
-
-                // Extract the peer's ut_metadata extension ID
-                if let BencodeValue::Dictionary(dict) = ext_dict {
-                    if let Some(BencodeValue::Dictionary(m_dict)) = dict.get(&b"m".to_vec()) {
-                        if let Some(BencodeValue::Integer(ut_metadata_id)) =
-                            m_dict.get(&b"ut_metadata".to_vec())
-                        {
-                            println!("Peer ID: {}", hex::encode(session.peer_id()));
-                            println!("Peer Metadata Extension ID: {}", ut_metadata_id);
-                            return Ok(());
-                        }
-                    }
-                }
-                break;
-            }
-            // Other message types (like bitfield), skip and continue
+        println!("Peer ID: {}", hex::encode(session.peer_id()));
+        if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
+            println!("Peer Metadata Extension ID: {}", ut_metadata_id);
         }
+        return Ok(());
     }
 
     println!("Peer ID: {}", hex::encode(session.peer_id()));
+
+    Ok(())
+}
+
+async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
+    let parsed_magnet = ParsedMagnet::parse(&uri)?;
+
+    // Convert hex info_hash to bytes
+    let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
+    let info_hash_array: [u8; 20] = info_hash_bytes
+        .try_into()
+        .map_err(|_| "Info hash must be 20 bytes")?;
+
+    // Get peers from tracker
+    let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999).await?;
+    if peers.is_empty() {
+        return Err("No peers available from tracker".into());
+    }
+
+    // Perform handshake with first peer
+    let (mut session, response) = PeerSession::connect(&peers[0], &info_hash_array)
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
+
+    // Check if peer supports extensions
+    let reserved_bytes = &response[20..28];
+    let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
+
+    if !supports_extensions {
+        return Err("Peer does not support extensions".into());
+    }
+
+    // Perform extension handshake
+    let ext_result = session
+        .extension_handshake()
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
+
+    let ut_metadata_id = ext_result
+        .ut_metadata_id
+        .ok_or("Peer does not support ut_metadata extension")?;
+
+    // Send metadata request for piece 0
+    session
+        .send_metadata_request(ut_metadata_id, 0)
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
+
+    // TODO: In later stages, we'll receive and process the metadata response here
 
     Ok(())
 }
@@ -508,6 +516,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Download { output, path } => handle_download(output, path).await?,
         Command::MagnetParse { uri } => handle_magnet_parse(uri)?,
         Command::MagnetHandshake { uri } => handle_magnet_handshake(uri).await?,
+        Command::MagnetInfo { uri } => handle_magnet_info(uri).await?,
     }
     Ok(())
 }
