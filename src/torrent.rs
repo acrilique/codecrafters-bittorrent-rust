@@ -32,6 +32,9 @@ pub enum BitTorrentError {
     #[error("incorrectly formed torrent file")]
     MalformedTorrent,
 
+    #[error("sha1-encoded info hash must be 20 bytes long")]
+    InvalidInfoHash,
+
     // I/O errors
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -186,8 +189,16 @@ impl ParsedTorrent {
         Sha1::digest(encode_bencode(&self.info_dict)).to_vec()
     }
 
+    pub fn info_hash_array(&self) -> Result<[u8; 20], BitTorrentError> {
+        let result: [u8; 20] = self
+            .info_hash()
+            .try_into()
+            .map_err(|_e| BitTorrentError::InvalidInfoHash)?;
+        Ok(result)
+    }
+
     pub async fn get_peers(&self) -> Result<Vec<String>, BitTorrentError> {
-        let info_hash_array: [u8; 20] = self.info_hash().try_into().expect("Hash must be 20 bytes");
+        let info_hash_array = self.info_hash_array()?;
         get_peers_from_tracker(
             &self.tracker_urls,
             &info_hash_array,
@@ -1377,18 +1388,21 @@ pub struct SharedDownloadContext {
 }
 
 impl SharedDownloadContext {
-    pub fn from_torrent(parsed: &ParsedTorrent) -> Self {
-        Self {
-            info_hash: parsed
-                .info_hash()
-                .try_into()
-                .expect("Hash must be 20 bytes"),
+    pub fn from_torrent(torrent: PathBuf) -> Result<Self, BitTorrentError> {
+        Ok(Self::from_parsed_torrent(&ParsedTorrent::from_file(
+            torrent,
+        )?)?)
+    }
+
+    pub fn from_parsed_torrent(parsed: &ParsedTorrent) -> Result<Self, BitTorrentError> {
+        Ok(Self {
+            info_hash: parsed.info_hash_array()?,
             pieces_hashes: Arc::new(parsed.info.pieces.clone()),
             num_pieces: parsed.info.num_pieces(),
             total_length: parsed.info.length as u64,
             nominal_piece_length: parsed.info.piece_length as u64,
             completed_pieces: Arc::new(Mutex::new(HashMap::new())),
-        }
+        })
     }
 
     pub fn from_info(info: &TorrentInfo, info_hash: [u8; 20]) -> Self {
@@ -1490,7 +1504,10 @@ impl SharedDownloadContext {
 
         // Propagate distributor error before attempting assembly
         if let Err(e) = distributor_result {
-            return Err(BitTorrentError::Protocol(format!("Distributor error: {}", e)));
+            return Err(BitTorrentError::Protocol(format!(
+                "Distributor error: {}",
+                e
+            )));
         }
 
         let completed = self.completed_pieces.lock().await;

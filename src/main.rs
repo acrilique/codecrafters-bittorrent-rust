@@ -140,13 +140,7 @@ async fn handle_peers(path: PathBuf) -> Result<(), BitTorrentError> {
 
 async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), BitTorrentError> {
     let parsed = ParsedTorrent::from_file(path)?;
-    let info_hash_array: [u8; 20] = parsed
-        .info_hash()
-        .try_into()
-        .expect("Hash must be 20 bytes");
-
-    let (session, _response) = PeerSession::connect(&peer, &info_hash_array).await?;
-
+    let (session, _response) = PeerSession::connect(&peer, &parsed.info_hash_array()?).await?;
     println!("Peer ID: {}", hex::encode(session.peer_id()));
     Ok(())
 }
@@ -157,10 +151,6 @@ async fn handle_download_piece(
     piece_index: u32,
 ) -> Result<(), BitTorrentError> {
     let parsed = ParsedTorrent::from_file(path)?;
-    let info_hash_array: [u8; 20] = parsed
-        .info_hash()
-        .try_into()
-        .expect("Hash must be 20 bytes");
 
     if piece_index as usize >= parsed.info.num_pieces() {
         return Err(BitTorrentError::PieceOutOfBounds {
@@ -174,7 +164,7 @@ async fn handle_download_piece(
         return Err(BitTorrentError::NoPeers);
     }
 
-    let mut session = PeerSession::new(&peers[0], &info_hash_array).await?;
+    let mut session = PeerSession::new(&peers[0], &parsed.info_hash_array()?).await?;
 
     let piece_length: u32 = parsed
         .info
@@ -212,7 +202,7 @@ async fn handle_download_piece(
 async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), BitTorrentError> {
     let path_display = path.display().to_string();
     let parsed = ParsedTorrent::from_file(path)?;
-    let shared = Arc::new(SharedDownloadContext::from_torrent(&parsed));
+    let shared = Arc::new(SharedDownloadContext::from_parsed_torrent(&parsed)?);
     let peers = parsed.get_peers().await?;
 
     let full_data = shared.download_all(peers).await?;
@@ -332,9 +322,10 @@ async fn handle_magnet_download_piece(
             _ => {
                 attempts += 1;
                 if attempts >= MAX_UNCHOKE_ATTEMPTS {
-                    return Err(BitTorrentError::Protocol(
-                        format!("exceeded {} attempts waiting for Unchoke", MAX_UNCHOKE_ATTEMPTS),
-                    ));
+                    return Err(BitTorrentError::Protocol(format!(
+                        "exceeded {} attempts waiting for Unchoke",
+                        MAX_UNCHOKE_ATTEMPTS
+                    )));
                 }
                 // Continue waiting for other message types (Bitfield, Have, etc.)
             }
