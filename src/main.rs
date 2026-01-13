@@ -449,30 +449,41 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
 
         session.stream_mut().write_all(&ext_msg).await?;
 
-        // Read extension handshake response
-        let mut len_buf = [0u8; 4];
-        session.stream_mut().read_exact(&mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
+        // Read messages until we get the extension handshake response
+        loop {
+            let mut len_buf = [0u8; 4];
+            session.stream_mut().read_exact(&mut len_buf).await?;
+            let msg_len = u32::from_be_bytes(len_buf) as usize;
 
-        let mut msg_buf = vec![0u8; msg_len];
-        session.stream_mut().read_exact(&mut msg_buf).await?;
-
-        // Verify it's an extension message (ID 20) with handshake (ext ID 0)
-        if msg_buf.len() >= 2 && msg_buf[0] == 20 && msg_buf[1] == 0 {
-            // Parse the bencoded dictionary
-            let mut payload_slice: &[u8] = &msg_buf[2..];
-            let ext_dict = decode_bencode(&mut payload_slice)?;
-
-            // Extract the peer's ut_metadata extension ID
-            if let BencodeValue::Dictionary(dict) = ext_dict
-                && let Some(BencodeValue::Dictionary(m_dict)) = dict.get(&b"m".to_vec())
-                && let Some(BencodeValue::Integer(ut_metadata_id)) =
-                    m_dict.get(&b"ut_metadata".to_vec())
-            {
-                println!("Peer ID: {}", hex::encode(session.peer_id()));
-                println!("Peer Metadata Extension ID: {}", ut_metadata_id);
-                return Ok(());
+            if msg_len == 0 {
+                // Keep-alive message, skip
+                continue;
             }
+
+            let mut msg_buf = vec![0u8; msg_len];
+            session.stream_mut().read_exact(&mut msg_buf).await?;
+
+            // Check if it's an extension message (ID 20) with handshake (ext ID 0)
+            if msg_buf.len() >= 2 && msg_buf[0] == 20 && msg_buf[1] == 0 {
+                // Parse the bencoded dictionary
+                let mut payload_slice: &[u8] = &msg_buf[2..];
+                let ext_dict = decode_bencode(&mut payload_slice)?;
+
+                // Extract the peer's ut_metadata extension ID
+                if let BencodeValue::Dictionary(dict) = ext_dict {
+                    if let Some(BencodeValue::Dictionary(m_dict)) = dict.get(&b"m".to_vec()) {
+                        if let Some(BencodeValue::Integer(ut_metadata_id)) =
+                            m_dict.get(&b"ut_metadata".to_vec())
+                        {
+                            println!("Peer ID: {}", hex::encode(session.peer_id()));
+                            println!("Peer Metadata Extension ID: {}", ut_metadata_id);
+                            return Ok(());
+                        }
+                    }
+                }
+                break;
+            }
+            // Other message types (like bitfield), skip and continue
         }
     }
 
