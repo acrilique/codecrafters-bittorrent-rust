@@ -1,4 +1,3 @@
-use crate::BitTorrentError;
 use crate::bencode::{BencodeValue, decode_bencode, encode_bencode};
 
 use iref::Uri;
@@ -13,12 +12,28 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use thiserror::Error;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     sync::{Mutex, mpsc},
     time::timeout,
 };
+
+#[derive(Debug, Error)]
+pub enum BitTorrentError {
+    #[error("not a bencoded value")]
+    ParseError,
+
+    #[error("unexpected end of bencoded string")]
+    UnexpectedEof,
+
+    #[error("incorrectly formed torrent file")]
+    MalformedTorrent,
+
+    #[error("file I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
@@ -498,6 +513,99 @@ impl ParsedMagnet {
             trackers,
         })
     }
+
+    /// Converts the hex info_hash string to a 20-byte array.
+    pub fn info_hash_bytes(&self) -> Result<[u8; 20], Box<dyn Error>> {
+        let bytes = hex::decode(&self.info_hash)?;
+        bytes
+            .try_into()
+            .map_err(|_| "Info hash must be 20 bytes".into())
+    }
+
+    /// Get peers from tracker using the magnet link's info hash and trackers.
+    pub async fn get_peers(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        let info_hash_array = self.info_hash_bytes()?;
+        get_peers_from_tracker(&self.trackers, &info_hash_array, 999).await
+    }
+
+    /// Connects to a peer and performs the handshake.
+    /// Returns the session, handshake response, and whether the peer supports extensions.
+    pub async fn connect_peer(&self) -> Result<(PeerSession, [u8; 68], bool), Box<dyn Error>> {
+        let info_hash_array = self.info_hash_bytes()?;
+        let peers = self.get_peers().await?;
+        if peers.is_empty() {
+            return Err("No peers available from tracker".into());
+        }
+
+        let (session, response) = PeerSession::connect(&peers[0], &info_hash_array)
+            .await
+            .map_err(|e| -> Box<dyn Error> { e })?;
+
+        // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
+        let reserved_bytes = &response[20..28];
+        let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
+
+        Ok((session, response, supports_extensions))
+    }
+
+    /// Fetches torrent metadata from peers using the extension protocol.
+    /// Returns the session (ready for further use), parsed TorrentInfo, and self.
+    pub async fn fetch_metadata(self) -> Result<MagnetMetadataResult, Box<dyn Error>> {
+        let (mut session, _response, supports_extensions) = self.connect_peer().await?;
+
+        if !supports_extensions {
+            return Err("Peer does not support extensions".into());
+        }
+
+        // Perform extension handshake
+        let ext_result = session
+            .extension_handshake()
+            .await
+            .map_err(|e| -> Box<dyn Error> { e })?;
+
+        let ut_metadata_id = ext_result
+            .ut_metadata_id
+            .ok_or("Peer does not support ut_metadata extension")?;
+
+        let metadata_size = ext_result
+            .metadata_size
+            .ok_or("Peer did not provide metadata_size")?;
+
+        // Fetch all metadata pieces
+        let metadata = session
+            .fetch_metadata(ut_metadata_id, metadata_size)
+            .await
+            .map_err(|e| -> Box<dyn Error> { e })?;
+
+        // Validate hash matches the info hash from the magnet link
+        let computed_hash = Sha1::digest(&metadata);
+        let expected_hash = hex::decode(&self.info_hash)?;
+        if computed_hash.as_slice() != expected_hash.as_slice() {
+            return Err(format!(
+                "Metadata hash mismatch: expected {}, got {}",
+                self.info_hash,
+                hex::encode(computed_hash)
+            )
+            .into());
+        }
+
+        // Parse the metadata using TorrentInfo
+        let info_dict = decode_bencode(&mut metadata.as_slice())?;
+        let info = TorrentInfo::try_from(&info_dict)?;
+
+        Ok(MagnetMetadataResult {
+            session,
+            info,
+            parsed_magnet: self,
+        })
+    }
+}
+
+/// Result of fetching metadata via the extension protocol
+pub struct MagnetMetadataResult {
+    pub session: PeerSession,
+    pub info: TorrentInfo,
+    pub parsed_magnet: ParsedMagnet,
 }
 
 async fn get_udp_peers(
@@ -1214,6 +1322,174 @@ impl SharedDownloadContext {
             nominal_piece_length: info.piece_length as u64,
             completed_pieces: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Downloads all pieces using the provided peers.
+    /// Returns the assembled file data.
+    pub async fn download_all(
+        self: Arc<Self>,
+        peers: Vec<String>,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let num_pieces = self.num_pieces;
+
+        let (retry_tx, mut retry_rx) = mpsc::channel::<u32>(num_pieces);
+        let (done_tx, mut done_rx) = mpsc::channel::<()>(num_pieces);
+
+        let (worker_txs, handles) =
+            Self::spawn_peer_workers(peers, Arc::clone(&self), retry_tx.clone(), done_tx.clone());
+
+        // Drop the original senders so channels close when all workers are done
+        drop(retry_tx);
+        drop(done_tx);
+
+        // Distribute work to peers in round-robin fashion
+        let distributor_handle = tokio::spawn(async move {
+            let num_workers = worker_txs.len();
+            if num_workers == 0 {
+                return Err("No workers available to distribute pieces".to_string());
+            }
+
+            let mut worker_idx = 0;
+            let mut failed_pieces = Vec::new();
+
+            // Send initial pieces
+            for piece_index in 0..num_pieces as u32 {
+                let (next_idx, success) =
+                    Self::try_assign_piece(piece_index, &worker_txs, worker_idx).await;
+                worker_idx = next_idx;
+                if !success {
+                    eprintln!(
+                        "Warning: Piece {} could not be assigned - all workers unavailable",
+                        piece_index
+                    );
+                    failed_pieces.push(piece_index);
+                }
+            }
+
+            // Track completion and handle retries
+            let mut completed_count = 0;
+            while completed_count < num_pieces {
+                tokio::select! {
+                    Some(()) = done_rx.recv() => completed_count += 1,
+                    Some(piece_index) = retry_rx.recv() => {
+                        let (next_idx, success) =
+                            Self::try_assign_piece(piece_index, &worker_txs, worker_idx).await;
+                        worker_idx = next_idx;
+                        if !success {
+                            eprintln!(
+                                "Warning: Retry for piece {} failed - all workers unavailable",
+                                piece_index
+                            );
+                            failed_pieces.push(piece_index);
+                        }
+                    }
+                    else => break,
+                }
+            }
+
+            drop(worker_txs);
+
+            if !failed_pieces.is_empty() {
+                return Err(format!(
+                    "Failed to assign {} piece(s): {:?}",
+                    failed_pieces.len(),
+                    failed_pieces
+                ));
+            }
+            Ok(())
+        });
+
+        // Wait for distributor and all workers to finish
+        if let Err(e) = distributor_handle
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+        {
+            eprintln!("Distributor error: {}", e);
+        }
+        for handle in handles {
+            if let Err(e) = handle.await {
+                eprintln!("Worker error: {}", e);
+            }
+        }
+
+        let completed = self.completed_pieces.lock().await;
+        Self::assemble_pieces(&completed, self.num_pieces, self.total_length)
+    }
+
+    /// Try to assign a piece to any available worker in round-robin fashion.
+    /// Returns the next worker index to try and whether assignment succeeded.
+    async fn try_assign_piece(
+        piece_index: u32,
+        worker_txs: &[mpsc::Sender<u32>],
+        start_idx: usize,
+    ) -> (usize, bool) {
+        let num_workers = worker_txs.len();
+        let mut idx = start_idx;
+        for _ in 0..num_workers {
+            if worker_txs[idx].send(piece_index).await.is_ok() {
+                return ((idx + 1) % num_workers, true);
+            }
+            idx = (idx + 1) % num_workers;
+        }
+        (idx, false)
+    }
+
+    /// Spawns peer workers and returns their channel senders and join handles.
+    fn spawn_peer_workers(
+        peers: Vec<String>,
+        shared: Arc<SharedDownloadContext>,
+        retry_tx: mpsc::Sender<u32>,
+        done_tx: mpsc::Sender<()>,
+    ) -> (Vec<mpsc::Sender<u32>>, Vec<tokio::task::JoinHandle<()>>) {
+        let mut worker_txs = Vec::new();
+        let mut handles = Vec::new();
+
+        for peer_addr in peers {
+            let (work_tx, work_rx) = mpsc::channel::<u32>(32);
+            worker_txs.push(work_tx);
+
+            let shared = Arc::clone(&shared);
+            let retry_tx = retry_tx.clone();
+            let done_tx = done_tx.clone();
+
+            handles.push(tokio::spawn(async move {
+                peer_worker(PeerWorkerContext {
+                    peer_addr,
+                    shared,
+                    work_rx,
+                    retry_tx,
+                    done_tx,
+                })
+                .await
+            }));
+        }
+
+        (worker_txs, handles)
+    }
+
+    /// Assemble completed pieces into full file data.
+    fn assemble_pieces(
+        completed: &HashMap<u32, Vec<u8>>,
+        num_pieces: usize,
+        total_length: u64,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        if completed.len() != num_pieces {
+            return Err(format!(
+                "Failed to download all pieces: got {}/{}",
+                completed.len(),
+                num_pieces
+            )
+            .into());
+        }
+
+        let mut full_data = Vec::with_capacity(total_length as usize);
+        for piece_index in 0..num_pieces as u32 {
+            let piece_data = completed
+                .get(&piece_index)
+                .ok_or_else(|| format!("Missing piece {}", piece_index))?;
+            full_data.extend_from_slice(piece_data);
+        }
+        Ok(full_data)
     }
 }
 

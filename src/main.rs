@@ -3,29 +3,13 @@ mod torrent;
 
 use bencode::decode_bencode;
 use torrent::{
-    ParsedMagnet, ParsedTorrent, PeerMessage, PeerSession, PeerWorkerContext,
-    SharedDownloadContext, TorrentInfo, get_peers_from_tracker, peer_worker,
+    MagnetMetadataResult, ParsedMagnet, ParsedTorrent, PeerMessage, PeerSession,
+    SharedDownloadContext,
 };
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
-use std::{collections::HashMap, error::Error, path::PathBuf, sync::Arc};
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum BitTorrentError {
-    #[error("not a bencoded value")]
-    ParseError,
-
-    #[error("unexpected end of bencoded string")]
-    UnexpectedEof,
-
-    #[error("incorrectly formed torrent file")]
-    MalformedTorrent,
-
-    #[error("file I/O error: {0}")]
-    Io(#[from] std::io::Error),
-}
+use std::{error::Error, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
 #[command(version, about, author)]
@@ -165,7 +149,6 @@ async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), Box<dyn Err
         .map_err(|e| -> Box<dyn Error> { e })?;
 
     println!("Peer ID: {}", hex::encode(session.peer_id()));
-
     Ok(())
 }
 
@@ -179,8 +162,8 @@ async fn handle_download_piece(
         .info_hash()
         .try_into()
         .expect("Hash must be 20 bytes");
-    let num_pieces = parsed.info.num_pieces();
-    if piece_index as usize >= num_pieces {
+
+    if piece_index as usize >= parsed.info.num_pieces() {
         return Err("Piece index out of bounds".into());
     }
 
@@ -188,19 +171,19 @@ async fn handle_download_piece(
     if peers.is_empty() {
         return Err("No peers available from tracker".into());
     }
+
     let mut session = PeerSession::new(&peers[0], &info_hash_array)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
-    // Calculate actual piece length (last piece may be smaller)
-    let piece_length = parsed.info.piece_length(piece_index);
-    // Piece lengths are always within u32 range (typically 256KB-4MB)
-    let piece_length_u32: u32 = piece_length
+    let piece_length: u32 = parsed
+        .info
+        .piece_length(piece_index)
         .try_into()
         .expect("piece_length exceeds u32::MAX");
 
     let piece_data = session
-        .download_piece(piece_index, piece_length_u32)
+        .download_piece(piece_index, piece_length)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
@@ -231,188 +214,13 @@ async fn handle_download_piece(
     Ok(())
 }
 
-/// Try to assign a piece to any available worker in round-robin fashion.
-/// Returns the next worker index to try and whether assignment succeeded.
-async fn try_assign_piece(
-    piece_index: u32,
-    worker_txs: &[tokio::sync::mpsc::Sender<u32>],
-    start_idx: usize,
-) -> (usize, bool) {
-    let num_workers = worker_txs.len();
-    let mut idx = start_idx;
-    for _ in 0..num_workers {
-        if worker_txs[idx].send(piece_index).await.is_ok() {
-            return ((idx + 1) % num_workers, true);
-        }
-        idx = (idx + 1) % num_workers;
-    }
-    (idx, false)
-}
-
-/// Spawns peer workers and returns their channel senders and join handles.
-fn spawn_peer_workers(
-    peers: Vec<String>,
-    shared: Arc<SharedDownloadContext>,
-    retry_tx: tokio::sync::mpsc::Sender<u32>,
-    done_tx: tokio::sync::mpsc::Sender<()>,
-) -> (
-    Vec<tokio::sync::mpsc::Sender<u32>>,
-    Vec<tokio::task::JoinHandle<()>>,
-) {
-    let mut worker_txs = Vec::new();
-    let mut handles = Vec::new();
-
-    for peer_addr in peers {
-        let (work_tx, work_rx) = tokio::sync::mpsc::channel::<u32>(32);
-        worker_txs.push(work_tx);
-
-        let shared = Arc::clone(&shared);
-        let retry_tx = retry_tx.clone();
-        let done_tx = done_tx.clone();
-
-        handles.push(tokio::spawn(async move {
-            peer_worker(PeerWorkerContext {
-                peer_addr,
-                shared,
-                work_rx,
-                retry_tx,
-                done_tx,
-            })
-            .await
-        }));
-    }
-
-    (worker_txs, handles)
-}
-
-/// Assemble completed pieces into full file data.
-fn assemble_pieces(
-    completed: &HashMap<u32, Vec<u8>>,
-    num_pieces: usize,
-    total_length: u64,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    if completed.len() != num_pieces {
-        return Err(format!(
-            "Failed to download all pieces: got {}/{}",
-            completed.len(),
-            num_pieces
-        )
-        .into());
-    }
-
-    let mut full_data = Vec::with_capacity(total_length as usize);
-    for piece_index in 0..num_pieces as u32 {
-        let piece_data = completed
-            .get(&piece_index)
-            .ok_or_else(|| format!("Missing piece {}", piece_index))?;
-        full_data.extend_from_slice(piece_data);
-    }
-    Ok(full_data)
-}
-
-/// Downloads all pieces using the provided shared context and peers.
-/// Returns the assembled file data.
-async fn download_all_pieces(
-    shared: Arc<SharedDownloadContext>,
-    peers: Vec<String>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let num_pieces = shared.num_pieces;
-
-    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u32>(num_pieces);
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(num_pieces);
-
-    let (worker_txs, handles) = spawn_peer_workers(
-        peers,
-        Arc::clone(&shared),
-        retry_tx.clone(),
-        done_tx.clone(),
-    );
-
-    // Drop the original senders so channels close when all workers are done
-    drop(retry_tx);
-    drop(done_tx);
-
-    // Distribute work to peers in round-robin fashion
-    let distributor_handle = tokio::spawn(async move {
-        let num_workers = worker_txs.len();
-        if num_workers == 0 {
-            return Err("No workers available to distribute pieces".to_string());
-        }
-
-        let mut worker_idx = 0;
-        let mut failed_pieces = Vec::new();
-
-        // Send initial pieces
-        for piece_index in 0..num_pieces as u32 {
-            let (next_idx, success) = try_assign_piece(piece_index, &worker_txs, worker_idx).await;
-            worker_idx = next_idx;
-            if !success {
-                eprintln!(
-                    "Warning: Piece {} could not be assigned - all workers unavailable",
-                    piece_index
-                );
-                failed_pieces.push(piece_index);
-            }
-        }
-
-        // Track completion and handle retries
-        let mut completed_count = 0;
-        while completed_count < num_pieces {
-            tokio::select! {
-                Some(()) = done_rx.recv() => completed_count += 1,
-                Some(piece_index) = retry_rx.recv() => {
-                    let (next_idx, success) =
-                        try_assign_piece(piece_index, &worker_txs, worker_idx).await;
-                    worker_idx = next_idx;
-                    if !success {
-                        eprintln!(
-                            "Warning: Retry for piece {} failed - all workers unavailable",
-                            piece_index
-                        );
-                        failed_pieces.push(piece_index);
-                    }
-                }
-                else => break,
-            }
-        }
-
-        drop(worker_txs);
-
-        if !failed_pieces.is_empty() {
-            return Err(format!(
-                "Failed to assign {} piece(s): {:?}",
-                failed_pieces.len(),
-                failed_pieces
-            ));
-        }
-        Ok(())
-    });
-
-    // Wait for distributor and all workers to finish
-    if let Err(e) = distributor_handle
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()))
-    {
-        eprintln!("Distributor error: {}", e);
-    }
-    for handle in handles {
-        if let Err(e) = handle.await {
-            eprintln!("Worker error: {}", e);
-        }
-    }
-
-    let completed = shared.completed_pieces.lock().await;
-    assemble_pieces(&completed, num_pieces, shared.total_length)
-}
-
 async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), Box<dyn Error>> {
     let path_display = path.display().to_string();
     let parsed = ParsedTorrent::from_file(path)?;
     let shared = Arc::new(SharedDownloadContext::from_torrent(&parsed));
-
     let peers = parsed.get_peers().await?;
 
-    let full_data = download_all_pieces(shared, peers).await?;
+    let full_data = shared.download_all(peers).await?;
 
     let output_path = output.unwrap_or_else(|| PathBuf::from(&parsed.info.name));
     tokio::fs::write(&output_path, &full_data).await?;
@@ -424,13 +232,11 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
 fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
     match ParsedMagnet::parse(&uri) {
         Ok(parsed) => {
-            if !parsed.trackers.is_empty() {
-                for tracker in parsed.trackers {
-                    println!("Tracker URL: {}", tracker);
-                }
+            for tracker in &parsed.trackers {
+                println!("Tracker URL: {}", tracker);
             }
             println!("Info Hash: {}", parsed.info_hash);
-            if let Some(name) = parsed.name {
+            if let Some(name) = &parsed.name {
                 println!("Name: {}", name);
             }
         }
@@ -439,97 +245,9 @@ fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Helper to establish a peer session from a magnet URI with extension support check.
-/// Returns the session, handshake response, and whether the peer supports extensions.
-async fn connect_magnet_peer(uri: &str) -> Result<(PeerSession, [u8; 68], bool), Box<dyn Error>> {
-    let parsed_magnet = ParsedMagnet::parse(uri)?;
-
-    // Convert hex info_hash to bytes
-    let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
-    let info_hash_array: [u8; 20] = info_hash_bytes
-        .try_into()
-        .map_err(|_| "Info hash must be 20 bytes")?;
-
-    // Get peers from tracker
-    let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999).await?;
-    if peers.is_empty() {
-        return Err("No peers available from tracker".into());
-    }
-
-    // Perform handshake with first peer
-    let (session, response) = PeerSession::connect(&peers[0], &info_hash_array)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
-
-    // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
-    let reserved_bytes = &response[20..28];
-    let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
-
-    Ok((session, response, supports_extensions))
-}
-
-/// Result of fetching metadata via the extension protocol
-struct MagnetMetadataResult {
-    session: PeerSession,
-    info: TorrentInfo,
-    parsed_magnet: ParsedMagnet,
-}
-
-/// Fetches torrent metadata from a magnet URI using the extension protocol.
-/// Returns the session (ready for further use), parsed TorrentInfo, and the parsed magnet link.
-async fn fetch_magnet_metadata(uri: &str) -> Result<MagnetMetadataResult, Box<dyn Error>> {
-    let parsed_magnet = ParsedMagnet::parse(uri)?;
-    let (mut session, _response, supports_extensions) = connect_magnet_peer(uri).await?;
-
-    if !supports_extensions {
-        return Err("Peer does not support extensions".into());
-    }
-
-    // Perform extension handshake
-    let ext_result = session
-        .extension_handshake()
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
-
-    let ut_metadata_id = ext_result
-        .ut_metadata_id
-        .ok_or("Peer does not support ut_metadata extension")?;
-
-    let metadata_size = ext_result
-        .metadata_size
-        .ok_or("Peer did not provide metadata_size")?;
-
-    // Fetch all metadata pieces
-    let metadata = session
-        .fetch_metadata(ut_metadata_id, metadata_size)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
-
-    // Validate hash matches the info hash from the magnet link
-    let computed_hash = Sha1::digest(&metadata);
-    let expected_hash = hex::decode(&parsed_magnet.info_hash)?;
-    if computed_hash.as_slice() != expected_hash.as_slice() {
-        return Err(format!(
-            "Metadata hash mismatch: expected {}, got {}",
-            parsed_magnet.info_hash,
-            hex::encode(computed_hash)
-        )
-        .into());
-    }
-
-    // Parse the metadata using TorrentInfo
-    let info_dict = decode_bencode(&mut metadata.as_slice())?;
-    let info = TorrentInfo::try_from(&info_dict)?;
-
-    Ok(MagnetMetadataResult {
-        session,
-        info,
-        parsed_magnet,
-    })
-}
-
 async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
-    let (mut session, _response, supports_extensions) = connect_magnet_peer(&uri).await?;
+    let parsed_magnet = ParsedMagnet::parse(&uri)?;
+    let (mut session, _response, supports_extensions) = parsed_magnet.connect_peer().await?;
 
     if supports_extensions {
         let ext_result = session
@@ -541,18 +259,17 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
         if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
             println!("Peer Metadata Extension ID: {}", ut_metadata_id);
         }
-        return Ok(());
+    } else {
+        println!("Peer ID: {}", hex::encode(session.peer_id()));
     }
-
-    println!("Peer ID: {}", hex::encode(session.peer_id()));
 
     Ok(())
 }
 
 async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
-    let result = fetch_magnet_metadata(&uri).await?;
+    let parsed_magnet = ParsedMagnet::parse(&uri)?;
+    let result = parsed_magnet.fetch_metadata().await?;
 
-    // Print output
     if !result.parsed_magnet.trackers.is_empty() {
         println!("Tracker URL: {}", result.parsed_magnet.trackers[0]);
     }
@@ -572,54 +289,45 @@ async fn handle_magnet_download_piece(
     uri: String,
     piece_index: u32,
 ) -> Result<(), Box<dyn Error>> {
+    let parsed_magnet = ParsedMagnet::parse(&uri)?;
     let MagnetMetadataResult {
         mut session,
         info,
         parsed_magnet: _,
-    } = fetch_magnet_metadata(&uri).await?;
+    } = parsed_magnet.fetch_metadata().await?;
 
-    // Validate piece index
-    let num_pieces = info.num_pieces();
-    if piece_index as usize >= num_pieces {
+    if piece_index as usize >= info.num_pieces() {
         return Err(format!(
             "Piece index {} out of bounds (total pieces: {})",
-            piece_index, num_pieces
+            piece_index,
+            info.num_pieces()
         )
         .into());
     }
 
-    // Calculate piece length for this specific piece
-    let piece_length = info.piece_length(piece_index);
-    let piece_length_u32: u32 = piece_length
+    let piece_length: u32 = info
+        .piece_length(piece_index)
         .try_into()
         .expect("piece_length exceeds u32::MAX");
 
-    // Now we need to set up the session for downloading pieces
-    // Note: Bitfield was already received and discarded during extension/metadata exchange
-    // Just send Interested and wait for Unchoke
+    // Send Interested and wait for Unchoke
     session
         .send_message(&PeerMessage::Interested)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
-    // Wait for Unchoke message
     loop {
         let received = session
             .read_message()
             .await
             .map_err(|e| -> Box<dyn Error> { e })?;
-        match received {
-            PeerMessage::Unchoke => break,
-            PeerMessage::Choke => continue,
-            PeerMessage::Have { .. } => continue,
-            PeerMessage::Bitfield { .. } => continue,
-            _ => continue,
+        if let PeerMessage::Unchoke = received {
+            break;
         }
     }
 
-    // Download the piece
     let piece_data = session
-        .download_piece(piece_index, piece_length_u32)
+        .download_piece(piece_index, piece_length)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
@@ -636,7 +344,6 @@ async fn handle_magnet_download_piece(
         .into());
     }
 
-    // Write to file or print result
     if let Some(output_path) = output {
         tokio::fs::write(&output_path, &piece_data).await?;
         println!(
@@ -659,33 +366,19 @@ async fn handle_magnet_download(
     output: Option<PathBuf>,
     uri: String,
 ) -> Result<(), Box<dyn Error>> {
+    let parsed_magnet = ParsedMagnet::parse(&uri)?;
+    let info_hash_array = parsed_magnet.info_hash_bytes()?;
+
     let MagnetMetadataResult {
         session: _,
         info,
         parsed_magnet,
-    } = fetch_magnet_metadata(&uri).await?;
+    } = ParsedMagnet::parse(&uri)?.fetch_metadata().await?;
 
-    // Convert hex info_hash to bytes
-    let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
-    let info_hash_array: [u8; 20] = info_hash_bytes
-        .try_into()
-        .map_err(|_| "Info hash must be 20 bytes")?;
-
-    // Create shared context from info
     let shared = Arc::new(SharedDownloadContext::from_info(&info, info_hash_array));
+    let peers = parsed_magnet.get_peers().await?;
 
-    // Get peers from tracker
-    let peers = get_peers_from_tracker(
-        &parsed_magnet.trackers,
-        &info_hash_array,
-        info.length as u64,
-    )
-    .await?;
-    if peers.is_empty() {
-        return Err("No peers available from tracker".into());
-    }
-
-    let full_data = download_all_pieces(shared, peers).await?;
+    let full_data = shared.download_all(peers).await?;
 
     let output_path = output.unwrap_or_else(|| PathBuf::from(&info.name));
     tokio::fs::write(&output_path, &full_data).await?;
