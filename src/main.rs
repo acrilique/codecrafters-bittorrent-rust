@@ -428,7 +428,7 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
         .map_err(|_| "Info hash must be 20 bytes")?;
 
     // Get peers from tracker (use a non-zero value for left to indicate we want the file)
-    let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999999).await?;
+    let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999).await?;
     if peers.is_empty() {
         return Err("No peers available from tracker".into());
     }
