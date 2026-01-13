@@ -461,7 +461,18 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
         if msg_buf.len() >= 2 && msg_buf[0] == 20 && msg_buf[1] == 0 {
             // Parse the bencoded dictionary
             let mut payload_slice: &[u8] = &msg_buf[2..];
-            let _ext_dict = decode_bencode(&mut payload_slice)?;
+            let ext_dict = decode_bencode(&mut payload_slice)?;
+
+            // Extract the peer's ut_metadata extension ID
+            if let BencodeValue::Dictionary(dict) = ext_dict
+                && let Some(BencodeValue::Dictionary(m_dict)) = dict.get(&b"m".to_vec())
+                && let Some(BencodeValue::Integer(ut_metadata_id)) =
+                    m_dict.get(&b"ut_metadata".to_vec())
+            {
+                println!("Peer ID: {}", hex::encode(session.peer_id()));
+                println!("Peer Metadata Extension ID: {}", ut_metadata_id);
+                return Ok(());
+            }
         }
     }
 
