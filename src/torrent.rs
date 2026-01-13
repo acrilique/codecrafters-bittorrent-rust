@@ -6,7 +6,6 @@ use reqwest::Client;
 use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    error::Error,
     fs,
     path::PathBuf,
     sync::Arc,
@@ -22,18 +21,96 @@ use tokio::{
 
 #[derive(Debug, Error)]
 pub enum BitTorrentError {
+    // Bencode errors
     #[error("not a bencoded value")]
     ParseError,
 
     #[error("unexpected end of bencoded string")]
     UnexpectedEof,
 
+    // Torrent file errors
     #[error("incorrectly formed torrent file")]
     MalformedTorrent,
 
-    #[error("file I/O error: {0}")]
+    // I/O errors
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    // Network/HTTP errors
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+
+    // Tracker errors
+    #[error("tracker error: {0}")]
+    Tracker(String),
+
+    #[error("no trackers available")]
+    NoTrackers,
+
+    #[error("no peers available from tracker")]
+    NoPeers,
+
+    // Protocol errors
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+
+    #[error("message too large: {length} bytes (max: {max})")]
+    MessageTooLarge { length: usize, max: usize },
+
+    #[error("peer choked during download")]
+    PeerChoked,
+
+    // Piece/download errors
+    #[error("piece {index} hash mismatch: expected {expected}, got {got}")]
+    HashMismatch {
+        index: u32,
+        expected: String,
+        got: String,
+    },
+
+    #[error("piece index {index} out of bounds (total: {total})")]
+    PieceOutOfBounds { index: u32, total: usize },
+
+    #[error("missing block at offset {offset} during reassembly")]
+    MissingBlock { offset: u32 },
+
+    #[error("download incomplete: got {got}/{expected} pieces")]
+    IncompleteDownload { got: usize, expected: usize },
+
+    // Magnet/extension errors
+    #[error("invalid magnet URI: {0}")]
+    InvalidMagnet(String),
+
+    #[error("peer does not support extensions")]
+    NoExtensionSupport,
+
+    #[error("peer does not support ut_metadata extension")]
+    NoMetadataSupport,
+
+    #[error("peer did not provide metadata_size")]
+    NoMetadataSize,
+
+    #[error("peer rejected metadata request")]
+    MetadataRejected,
+
+    #[error("metadata hash mismatch: expected {expected}, got {got}")]
+    MetadataHashMismatch { expected: String, got: String },
+
+    // Timeout errors
+    #[error("operation timed out: {0}")]
+    Timeout(String),
+
+    // Hex decoding errors
+    #[error("hex decode error: {0}")]
+    HexDecode(#[from] hex::FromHexError),
 }
+
+// Make BitTorrentError Send + Sync for use in async contexts
+unsafe impl Send for BitTorrentError {}
+unsafe impl Sync for BitTorrentError {}
 
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
@@ -113,7 +190,7 @@ impl ParsedTorrent {
         Sha1::digest(encode_bencode(&self.info_dict)).to_vec()
     }
 
-    pub async fn get_peers(&self) -> Result<Vec<String>, Box<dyn Error>> {
+    pub async fn get_peers(&self) -> Result<Vec<String>, BitTorrentError> {
         let info_hash_array: [u8; 20] = self.info_hash().try_into().expect("Hash must be 20 bytes");
         get_peers_from_tracker(
             &self.tracker_urls,
@@ -462,11 +539,13 @@ pub struct ParsedMagnet {
 }
 
 impl ParsedMagnet {
-    pub fn parse(uri: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let parsed = Uri::new(uri).map_err(|e| e.to_string())?;
+    pub fn parse(uri: &str) -> Result<Self, BitTorrentError> {
+        let parsed = Uri::new(uri).map_err(|e| BitTorrentError::InvalidMagnet(e.to_string()))?;
 
         if parsed.scheme().as_str() != "magnet" {
-            return Err("URI scheme is not 'magnet'".into());
+            return Err(BitTorrentError::InvalidMagnet(
+                "URI scheme is not 'magnet'".to_string(),
+            ));
         }
 
         let mut info_hash = None;
@@ -474,7 +553,9 @@ impl ParsedMagnet {
         let mut trackers = Vec::new();
         for (key, value) in parsed
             .query()
-            .ok_or("No query parameters found")?
+            .ok_or(BitTorrentError::InvalidMagnet(
+                "No query parameters found".to_string(),
+            ))?
             .as_str()
             .split('&')
             .map(|pair| {
@@ -506,7 +587,9 @@ impl ParsedMagnet {
             }
         }
 
-        let info_hash = info_hash.ok_or("Missing 'xt' parameter with info hash")?;
+        let info_hash = info_hash.ok_or(BitTorrentError::InvalidMagnet(
+            "Missing 'xt' parameter with info hash".to_string(),
+        ))?;
         Ok(ParsedMagnet {
             info_hash,
             name,
@@ -515,31 +598,29 @@ impl ParsedMagnet {
     }
 
     /// Converts the hex info_hash string to a 20-byte array.
-    pub fn info_hash_bytes(&self) -> Result<[u8; 20], Box<dyn Error>> {
+    pub fn info_hash_bytes(&self) -> Result<[u8; 20], BitTorrentError> {
         let bytes = hex::decode(&self.info_hash)?;
         bytes
             .try_into()
-            .map_err(|_| "Info hash must be 20 bytes".into())
+            .map_err(|_| BitTorrentError::InvalidMagnet("Info hash must be 20 bytes".to_string()))
     }
 
     /// Get peers from tracker using the magnet link's info hash and trackers.
-    pub async fn get_peers(&self) -> Result<Vec<String>, Box<dyn Error>> {
+    pub async fn get_peers(&self) -> Result<Vec<String>, BitTorrentError> {
         let info_hash_array = self.info_hash_bytes()?;
         get_peers_from_tracker(&self.trackers, &info_hash_array, 999).await
     }
 
     /// Connects to a peer and performs the handshake.
     /// Returns the session, handshake response, and whether the peer supports extensions.
-    pub async fn connect_peer(&self) -> Result<(PeerSession, [u8; 68], bool), Box<dyn Error>> {
+    pub async fn connect_peer(&self) -> Result<(PeerSession, [u8; 68], bool), BitTorrentError> {
         let info_hash_array = self.info_hash_bytes()?;
         let peers = self.get_peers().await?;
         if peers.is_empty() {
-            return Err("No peers available from tracker".into());
+            return Err(BitTorrentError::NoPeers);
         }
 
-        let (session, response) = PeerSession::connect(&peers[0], &info_hash_array)
-            .await
-            .map_err(|e| -> Box<dyn Error> { e })?;
+        let (session, response) = PeerSession::connect(&peers[0], &info_hash_array).await?;
 
         // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
         let reserved_bytes = &response[20..28];
@@ -550,43 +631,37 @@ impl ParsedMagnet {
 
     /// Fetches torrent metadata from peers using the extension protocol.
     /// Returns the session (ready for further use), parsed TorrentInfo, and self.
-    pub async fn fetch_metadata(self) -> Result<MagnetMetadataResult, Box<dyn Error>> {
+    pub async fn fetch_metadata(self) -> Result<MagnetMetadataResult, BitTorrentError> {
         let (mut session, _response, supports_extensions) = self.connect_peer().await?;
 
         if !supports_extensions {
-            return Err("Peer does not support extensions".into());
+            return Err(BitTorrentError::NoExtensionSupport);
         }
 
         // Perform extension handshake
-        let ext_result = session
-            .extension_handshake()
-            .await
-            .map_err(|e| -> Box<dyn Error> { e })?;
+        let ext_result = session.extension_handshake().await?;
 
         let ut_metadata_id = ext_result
             .ut_metadata_id
-            .ok_or("Peer does not support ut_metadata extension")?;
+            .ok_or(BitTorrentError::NoMetadataSupport)?;
 
         let metadata_size = ext_result
             .metadata_size
-            .ok_or("Peer did not provide metadata_size")?;
+            .ok_or(BitTorrentError::NoMetadataSize)?;
 
         // Fetch all metadata pieces
         let metadata = session
             .fetch_metadata(ut_metadata_id, metadata_size)
-            .await
-            .map_err(|e| -> Box<dyn Error> { e })?;
+            .await?;
 
         // Validate hash matches the info hash from the magnet link
         let computed_hash = Sha1::digest(&metadata);
         let expected_hash = hex::decode(&self.info_hash)?;
         if computed_hash.as_slice() != expected_hash.as_slice() {
-            return Err(format!(
-                "Metadata hash mismatch: expected {}, got {}",
-                self.info_hash,
-                hex::encode(computed_hash)
-            )
-            .into());
+            return Err(BitTorrentError::MetadataHashMismatch {
+                expected: self.info_hash.clone(),
+                got: hex::encode(computed_hash),
+            });
         }
 
         // Parse the metadata using TorrentInfo
@@ -613,22 +688,17 @@ async fn get_udp_peers(
     info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     left: u64,
-) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+) -> Result<Vec<String>, BitTorrentError> {
     // 1. Parse UDP URL
     let url_part = tracker_url
         .strip_prefix("udp://")
-        .ok_or("Invalid UDP URL")?;
+        .ok_or_else(|| BitTorrentError::Tracker("Invalid UDP URL".to_string()))?;
     // Remove any path part (e.g. /announce)
     let host_port = url_part.split('/').next().unwrap_or(url_part);
 
     // 2. Bind UDP socket
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
-    socket
-        .connect(host_port)
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.connect(host_port).await?;
 
     // 3. Connect Request
     let protocol_id: u64 = 0x41727101980;
@@ -640,31 +710,34 @@ async fn get_udp_peers(
     connect_req.extend_from_slice(&action_connect.to_be_bytes());
     connect_req.extend_from_slice(&transaction_id.to_be_bytes());
 
-    socket
-        .send(&connect_req)
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+    socket.send(&connect_req).await?;
 
     // Wait for response with timeout
     let mut buf = vec![0u8; 1024];
     let (len, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
         .await
-        .map_err(|_| "UDP connect timeout")?
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+        .map_err(|_| BitTorrentError::Timeout("UDP connect".to_string()))??;
 
     let resp = &buf[..len];
     if resp.len() < 16 {
-        return Err("Invalid connect response length".into());
+        return Err(BitTorrentError::Tracker(
+            "Invalid connect response length".to_string(),
+        ));
     }
 
     let action = u32::from_be_bytes(resp[0..4].try_into().unwrap());
     let res_transaction_id = u32::from_be_bytes(resp[4..8].try_into().unwrap());
 
     if res_transaction_id != transaction_id {
-        return Err("Transaction ID mismatch".into());
+        return Err(BitTorrentError::Tracker(
+            "Transaction ID mismatch".to_string(),
+        ));
     }
     if action != 0 {
-        return Err(format!("Connect failed with action {}", action).into());
+        return Err(BitTorrentError::Tracker(format!(
+            "Connect failed with action {}",
+            action
+        )));
     }
 
     let connection_id = u64::from_be_bytes(resp[8..16].try_into().unwrap());
@@ -696,30 +769,33 @@ async fn get_udp_peers(
     announce_req.extend_from_slice(&num_want.to_be_bytes());
     announce_req.extend_from_slice(&port.to_be_bytes());
 
-    socket
-        .send(&announce_req)
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+    socket.send(&announce_req).await?;
 
     // Wait for response
     let (len, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
         .await
-        .map_err(|_| "UDP announce timeout")?
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+        .map_err(|_| BitTorrentError::Timeout("UDP announce".to_string()))??;
 
     let resp = &buf[..len];
     if resp.len() < 20 {
-        return Err("Invalid announce response length".into());
+        return Err(BitTorrentError::Tracker(
+            "Invalid announce response length".to_string(),
+        ));
     }
 
     let action = u32::from_be_bytes(resp[0..4].try_into().unwrap());
     let res_transaction_id = u32::from_be_bytes(resp[4..8].try_into().unwrap());
 
     if res_transaction_id != transaction_id_announce {
-        return Err("Transaction ID mismatch".into());
+        return Err(BitTorrentError::Tracker(
+            "Transaction ID mismatch".to_string(),
+        ));
     }
     if action != 1 {
-        return Err(format!("Announce failed with action {}", action).into());
+        return Err(BitTorrentError::Tracker(format!(
+            "Announce failed with action {}",
+            action
+        )));
     }
 
     // Parse peers
@@ -744,7 +820,7 @@ pub async fn get_peers_from_tracker(
     tracker_urls: &[String],
     info_hash: &[u8; 20],
     left: u64,
-) -> Result<Vec<String>, Box<dyn Error>> {
+) -> Result<Vec<String>, BitTorrentError> {
     let client = Client::new();
 
     // Generate a random 20-byte peer ID
@@ -764,7 +840,7 @@ pub async fn get_peers_from_tracker(
         .collect();
 
     // Try each HTTP tracker until one succeeds
-    let mut last_error: Option<Box<dyn Error>> = None;
+    let mut last_error: Option<BitTorrentError> = None;
     for tracker_url in http_trackers {
         let url = format!("{}{}", tracker_url, url_params);
 
@@ -778,10 +854,10 @@ pub async fn get_peers_from_tracker(
                             if let Some(BencodeValue::ByteString(failure)) =
                                 dict.get(b"failure reason".as_slice())
                             {
-                                last_error = Some(
-                                    format!("Tracker error: {}", String::from_utf8_lossy(failure))
-                                        .into(),
-                                );
+                                last_error = Some(BitTorrentError::Tracker(format!(
+                                    "Tracker error: {}",
+                                    String::from_utf8_lossy(failure)
+                                )));
                                 continue;
                             }
 
@@ -802,21 +878,27 @@ pub async fn get_peers_from_tracker(
                                 }
                                 return Ok(peer_list);
                             } else {
-                                last_error = Some("Tracker response missing 'peers' field".into());
+                                last_error = Some(BitTorrentError::Tracker(
+                                    "Tracker response missing 'peers' field".to_string(),
+                                ));
                             }
                         }
                         Ok(_) => {
-                            last_error = Some("Tracker response is not a dictionary".into());
+                            last_error = Some(BitTorrentError::Tracker(
+                                "Tracker response is not a dictionary".to_string(),
+                            ));
                         }
                         Err(e) => {
-                            last_error =
-                                Some(format!("Failed to decode tracker response: {}", e).into());
+                            last_error = Some(BitTorrentError::Tracker(format!(
+                                "Failed to decode tracker response: {}",
+                                e
+                            )));
                         }
                     }
                 }
-                Err(e) => last_error = Some(Box::new(e)),
+                Err(e) => last_error = Some(BitTorrentError::Http(e)),
             },
-            Err(e) => last_error = Some(Box::new(e)),
+            Err(e) => last_error = Some(BitTorrentError::Http(e)),
         }
     }
 
@@ -837,7 +919,7 @@ pub async fn get_peers_from_tracker(
     if let Some(e) = last_error {
         return Err(e);
     }
-    Err("No trackers available (HTTP or UDP)".into())
+    Err(BitTorrentError::NoTrackers)
 }
 
 /// A peer session wrapping a TCP connection with BitTorrent protocol state.
@@ -854,7 +936,7 @@ impl PeerSession {
     pub async fn connect(
         peer_addr: &str,
         info_hash: &[u8; 20],
-    ) -> Result<(Self, [u8; 68]), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(Self, [u8; 68]), BitTorrentError> {
         let mut stream = TcpStream::connect(peer_addr).await?;
 
         let mut message = Vec::with_capacity(68);
@@ -871,7 +953,7 @@ impl PeerSession {
         stream.read_exact(&mut response).await?;
 
         if &response[28..48] != info_hash {
-            return Err("Handshake info_hash mismatch".into());
+            return Err(BitTorrentError::Handshake("info_hash mismatch".to_string()));
         }
 
         let mut peer_id = [0u8; 20];
@@ -887,10 +969,7 @@ impl PeerSession {
     }
 
     /// Creates a ready-to-use session: handshake, bitfield, interested, and unchoke.
-    pub async fn new(
-        peer_addr: &str,
-        info_hash: &[u8; 20],
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+    pub async fn new(peer_addr: &str, info_hash: &[u8; 20]) -> Result<Self, BitTorrentError> {
         let (mut session, _response) = Self::connect(peer_addr, info_hash).await?;
 
         // Wait for Bitfield message, skipping keep-alives and other messages
@@ -941,16 +1020,13 @@ impl PeerSession {
     }
 
     /// Sends a peer message.
-    pub async fn send_message(
-        &mut self,
-        msg: &PeerMessage,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    pub async fn send_message(&mut self, msg: &PeerMessage) -> Result<(), BitTorrentError> {
         self.stream.write_all(&msg.to_bytes()).await?;
         Ok(())
     }
 
     /// Reads the next peer message, skipping keep-alive messages.
-    pub async fn read_message(&mut self) -> Result<PeerMessage, Box<dyn Error + Send + Sync>> {
+    pub async fn read_message(&mut self) -> Result<PeerMessage, BitTorrentError> {
         let mut len_buf = [0u8; 4];
         loop {
             self.stream.read_exact(&mut len_buf).await?;
@@ -961,16 +1037,16 @@ impl PeerSession {
             }
 
             if msg_len > MAX_MSG_LEN {
-                return Err(
-                    format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
-                );
+                return Err(BitTorrentError::MessageTooLarge {
+                    length: msg_len,
+                    max: MAX_MSG_LEN,
+                });
             }
 
             let mut buf = vec![0u8; msg_len];
             self.stream.read_exact(&mut buf).await?;
 
-            return PeerMessage::from_bytes(&buf)
-                .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() });
+            return PeerMessage::from_bytes(&buf);
         }
     }
 
@@ -979,7 +1055,7 @@ impl PeerSession {
         &mut self,
         piece_index: u32,
         piece_length: u32,
-    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<u8>, BitTorrentError> {
         // Pre-calculate all blocks needed for this piece
         let mut pending_requests: VecDeque<(u32, u32)> = VecDeque::new();
         let mut offset: u32 = 0;
@@ -1014,10 +1090,14 @@ impl PeerSession {
                     block,
                 } => {
                     if index != piece_index {
-                        return Err("Received piece for wrong index".into());
+                        return Err(BitTorrentError::Protocol(
+                            "Received piece for wrong index".to_string(),
+                        ));
                     }
                     if !outstanding.remove(&begin) {
-                        return Err("Received unexpected block".into());
+                        return Err(BitTorrentError::Protocol(
+                            "Received unexpected block".to_string(),
+                        ));
                     }
                     received_blocks.insert(begin, block);
 
@@ -1033,7 +1113,7 @@ impl PeerSession {
                     }
                 }
                 PeerMessage::Choke => {
-                    return Err("Peer choked us during download".into());
+                    return Err(BitTorrentError::PeerChoked);
                 }
                 _ => continue,
             }
@@ -1045,7 +1125,7 @@ impl PeerSession {
         while offset < piece_length {
             let block = received_blocks
                 .remove(&offset)
-                .ok_or("Missing block during reassembly")?;
+                .ok_or(BitTorrentError::MissingBlock { offset })?;
             offset += block.len() as u32;
             piece_data.extend(block);
         }
@@ -1055,9 +1135,7 @@ impl PeerSession {
 
     /// Reads a raw message from the stream (length prefix + payload).
     /// Returns None for keep-alive messages.
-    pub async fn read_raw_message(
-        &mut self,
-    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+    pub async fn read_raw_message(&mut self) -> Result<Option<Vec<u8>>, BitTorrentError> {
         let mut len_buf = [0u8; 4];
         self.stream.read_exact(&mut len_buf).await?;
         let msg_len = u32::from_be_bytes(len_buf) as usize;
@@ -1067,9 +1145,10 @@ impl PeerSession {
         }
 
         if msg_len > MAX_MSG_LEN {
-            return Err(
-                format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
-            );
+            return Err(BitTorrentError::MessageTooLarge {
+                length: msg_len,
+                max: MAX_MSG_LEN,
+            });
         }
 
         let mut buf = vec![0u8; msg_len];
@@ -1082,7 +1161,7 @@ impl PeerSession {
         &mut self,
         ext_msg_id: u8,
         payload: &[u8],
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(), BitTorrentError> {
         let msg_len = (2 + payload.len()) as u32;
         let mut msg = msg_len.to_be_bytes().to_vec();
         msg.push(EXTENSION_MESSAGE_ID);
@@ -1096,7 +1175,7 @@ impl PeerSession {
     /// Returns the peer's extension capabilities.
     pub async fn extension_handshake(
         &mut self,
-    ) -> Result<ExtensionHandshakeResult, Box<dyn Error + Send + Sync>> {
+    ) -> Result<ExtensionHandshakeResult, BitTorrentError> {
         // Build extension handshake payload: {"m": {"ut_metadata": 1}}
         let mut m_dict = BTreeMap::new();
         m_dict.insert(b"ut_metadata".to_vec(), BencodeValue::Integer(1));
@@ -1156,7 +1235,7 @@ impl PeerSession {
         &mut self,
         peer_metadata_id: u8,
         piece: u32,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(), BitTorrentError> {
         // Build the bencoded dictionary: {'msg_type': 0, 'piece': <piece>}
         let mut request_dict = BTreeMap::new();
         request_dict.insert(b"msg_type".to_vec(), BencodeValue::Integer(0)); // 0 = request
@@ -1173,9 +1252,7 @@ impl PeerSession {
 
     /// Receives a metadata data message and returns the piece index and raw metadata bytes.
     /// The caller should validate the hash and parse the info dictionary.
-    pub async fn receive_metadata(
-        &mut self,
-    ) -> Result<(u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
+    pub async fn receive_metadata(&mut self) -> Result<(u32, Vec<u8>), BitTorrentError> {
         // Our metadata extension ID is always 1 (as we sent in the extension handshake)
         const OUR_METADATA_ID: u8 = 1;
 
@@ -1210,11 +1287,13 @@ impl PeerSession {
                                 BencodeValue::Integer(i) => Some(*i as u32),
                                 _ => None,
                             })
-                            .ok_or("Missing piece index in metadata response")?;
+                            .ok_or(BitTorrentError::Protocol(
+                                "Missing piece index in metadata response".to_string(),
+                            ))?;
                         return Ok((piece_index, metadata));
                     } else if *msg_type == 2 {
                         // msg_type 2 = reject
-                        return Err("Peer rejected metadata request".into());
+                        return Err(BitTorrentError::MetadataRejected);
                     }
                 }
             }
@@ -1229,7 +1308,7 @@ impl PeerSession {
         &mut self,
         peer_metadata_id: u8,
         metadata_size: u64,
-    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Vec<u8>, BitTorrentError> {
         const METADATA_PIECE_SIZE: u64 = 16384; // 16 KiB per BEP 9
 
         let num_pieces = metadata_size.div_ceil(METADATA_PIECE_SIZE) as u32;
@@ -1260,7 +1339,10 @@ impl PeerSession {
             let (piece_index, piece_data) = self.receive_metadata().await?;
 
             if !outstanding.remove(&piece_index) {
-                return Err(format!("Received unexpected metadata piece {}", piece_index).into());
+                return Err(BitTorrentError::Protocol(format!(
+                    "Received unexpected metadata piece {}",
+                    piece_index
+                )));
             }
             received_pieces.insert(piece_index, piece_data);
 
@@ -1275,9 +1357,9 @@ impl PeerSession {
         // Reassemble metadata in correct order
         let mut metadata = Vec::with_capacity(metadata_size as usize);
         for piece in 0..num_pieces {
-            let piece_data = received_pieces
-                .remove(&piece)
-                .ok_or_else(|| format!("Missing metadata piece {}", piece))?;
+            let piece_data = received_pieces.remove(&piece).ok_or_else(|| {
+                BitTorrentError::Protocol(format!("Missing metadata piece {}", piece))
+            })?;
             metadata.extend_from_slice(&piece_data);
         }
 
@@ -1329,7 +1411,7 @@ impl SharedDownloadContext {
     pub async fn download_all(
         self: Arc<Self>,
         peers: Vec<String>,
-    ) -> Result<Vec<u8>, Box<dyn Error>> {
+    ) -> Result<Vec<u8>, BitTorrentError> {
         let num_pieces = self.num_pieces;
 
         let (retry_tx, mut retry_rx) = mpsc::channel::<u32>(num_pieces);
@@ -1472,21 +1554,19 @@ impl SharedDownloadContext {
         completed: &HashMap<u32, Vec<u8>>,
         num_pieces: usize,
         total_length: u64,
-    ) -> Result<Vec<u8>, Box<dyn Error>> {
+    ) -> Result<Vec<u8>, BitTorrentError> {
         if completed.len() != num_pieces {
-            return Err(format!(
-                "Failed to download all pieces: got {}/{}",
-                completed.len(),
-                num_pieces
-            )
-            .into());
+            return Err(BitTorrentError::IncompleteDownload {
+                got: completed.len(),
+                expected: num_pieces,
+            });
         }
 
         let mut full_data = Vec::with_capacity(total_length as usize);
         for piece_index in 0..num_pieces as u32 {
-            let piece_data = completed
-                .get(&piece_index)
-                .ok_or_else(|| format!("Missing piece {}", piece_index))?;
+            let piece_data = completed.get(&piece_index).ok_or_else(|| {
+                BitTorrentError::Protocol(format!("Missing piece {}", piece_index))
+            })?;
             full_data.extend_from_slice(piece_data);
         }
         Ok(full_data)

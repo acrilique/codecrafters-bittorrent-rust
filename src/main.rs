@@ -3,13 +3,13 @@ mod torrent;
 
 use bencode::decode_bencode;
 use torrent::{
-    MagnetMetadataResult, ParsedMagnet, ParsedTorrent, PeerMessage, PeerSession,
+    BitTorrentError, MagnetMetadataResult, ParsedMagnet, ParsedTorrent, PeerMessage, PeerSession,
     SharedDownloadContext,
 };
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
-use std::{error::Error, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
 #[command(version, about, author)]
@@ -101,7 +101,7 @@ enum Command {
     },
 }
 
-fn handle_decode(input: String) -> Result<(), Box<dyn Error>> {
+fn handle_decode(input: String) -> Result<(), BitTorrentError> {
     match decode_bencode(&mut input.as_bytes()) {
         Ok(decoded) => println!("{decoded}"),
         Err(e) => eprintln!("Error while decoding: {e}"),
@@ -109,7 +109,7 @@ fn handle_decode(input: String) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn handle_info(path: PathBuf) -> Result<(), Box<dyn Error>> {
+fn handle_info(path: PathBuf) -> Result<(), BitTorrentError> {
     match ParsedTorrent::from_file(path) {
         Ok(parsed) => {
             println!(
@@ -128,7 +128,7 @@ fn handle_info(path: PathBuf) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn handle_peers(path: PathBuf) -> Result<(), Box<dyn Error>> {
+async fn handle_peers(path: PathBuf) -> Result<(), BitTorrentError> {
     let parsed = ParsedTorrent::from_file(path)?;
     let peers = parsed.get_peers().await?;
     for peer in peers {
@@ -137,16 +137,14 @@ async fn handle_peers(path: PathBuf) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), Box<dyn Error>> {
+async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), BitTorrentError> {
     let parsed = ParsedTorrent::from_file(path)?;
     let info_hash_array: [u8; 20] = parsed
         .info_hash()
         .try_into()
         .expect("Hash must be 20 bytes");
 
-    let (session, _response) = PeerSession::connect(&peer, &info_hash_array)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
+    let (session, _response) = PeerSession::connect(&peer, &info_hash_array).await?;
 
     println!("Peer ID: {}", hex::encode(session.peer_id()));
     Ok(())
@@ -156,7 +154,7 @@ async fn handle_download_piece(
     output: Option<PathBuf>,
     path: PathBuf,
     piece_index: u32,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), BitTorrentError> {
     let parsed = ParsedTorrent::from_file(path)?;
     let info_hash_array: [u8; 20] = parsed
         .info_hash()
@@ -164,17 +162,18 @@ async fn handle_download_piece(
         .expect("Hash must be 20 bytes");
 
     if piece_index as usize >= parsed.info.num_pieces() {
-        return Err("Piece index out of bounds".into());
+        return Err(BitTorrentError::PieceOutOfBounds {
+            index: piece_index,
+            total: parsed.info.num_pieces(),
+        });
     }
 
     let peers = parsed.get_peers().await?;
     if peers.is_empty() {
-        return Err("No peers available from tracker".into());
+        return Err(BitTorrentError::NoPeers);
     }
 
-    let mut session = PeerSession::new(&peers[0], &info_hash_array)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
+    let mut session = PeerSession::new(&peers[0], &info_hash_array).await?;
 
     let piece_length: u32 = parsed
         .info
@@ -182,22 +181,17 @@ async fn handle_download_piece(
         .try_into()
         .expect("piece_length exceeds u32::MAX");
 
-    let piece_data = session
-        .download_piece(piece_index, piece_length)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
+    let piece_data = session.download_piece(piece_index, piece_length).await?;
 
     // Verify piece hash
     let computed_hash = Sha1::digest(&piece_data);
     let expected_hash = &parsed.info.pieces[piece_index as usize];
     if computed_hash.as_slice() != expected_hash {
-        return Err(format!(
-            "Piece {} hash mismatch: expected {}, got {}",
-            piece_index,
-            hex::encode(expected_hash),
-            hex::encode(computed_hash)
-        )
-        .into());
+        return Err(BitTorrentError::HashMismatch {
+            index: piece_index,
+            expected: hex::encode(expected_hash),
+            got: hex::encode(computed_hash),
+        });
     }
 
     if let Some(output_path) = output {
@@ -214,7 +208,7 @@ async fn handle_download_piece(
     Ok(())
 }
 
-async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), Box<dyn Error>> {
+async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), BitTorrentError> {
     let path_display = path.display().to_string();
     let parsed = ParsedTorrent::from_file(path)?;
     let shared = Arc::new(SharedDownloadContext::from_torrent(&parsed));
@@ -229,7 +223,7 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
     Ok(())
 }
 
-fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
+fn handle_magnet_parse(uri: String) -> Result<(), BitTorrentError> {
     match ParsedMagnet::parse(&uri) {
         Ok(parsed) => {
             for tracker in &parsed.trackers {
@@ -245,15 +239,12 @@ fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
+async fn handle_magnet_handshake(uri: String) -> Result<(), BitTorrentError> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
     let (mut session, _response, supports_extensions) = parsed_magnet.connect_peer().await?;
 
     if supports_extensions {
-        let ext_result = session
-            .extension_handshake()
-            .await
-            .map_err(|e| -> Box<dyn Error> { e })?;
+        let ext_result = session.extension_handshake().await?;
 
         println!("Peer ID: {}", hex::encode(session.peer_id()));
         if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
@@ -266,7 +257,7 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
+async fn handle_magnet_info(uri: String) -> Result<(), BitTorrentError> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
     let result = parsed_magnet.fetch_metadata().await?;
 
@@ -288,7 +279,7 @@ async fn handle_magnet_download_piece(
     output: Option<PathBuf>,
     uri: String,
     piece_index: u32,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), BitTorrentError> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
     let MagnetMetadataResult {
         mut session,
@@ -297,12 +288,10 @@ async fn handle_magnet_download_piece(
     } = parsed_magnet.fetch_metadata().await?;
 
     if piece_index as usize >= info.num_pieces() {
-        return Err(format!(
-            "Piece index {} out of bounds (total pieces: {})",
-            piece_index,
-            info.num_pieces()
-        )
-        .into());
+        return Err(BitTorrentError::PieceOutOfBounds {
+            index: piece_index,
+            total: info.num_pieces(),
+        });
     }
 
     let piece_length: u32 = info
@@ -311,37 +300,26 @@ async fn handle_magnet_download_piece(
         .expect("piece_length exceeds u32::MAX");
 
     // Send Interested and wait for Unchoke
-    session
-        .send_message(&PeerMessage::Interested)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
+    session.send_message(&PeerMessage::Interested).await?;
 
     loop {
-        let received = session
-            .read_message()
-            .await
-            .map_err(|e| -> Box<dyn Error> { e })?;
+        let received = session.read_message().await?;
         if let PeerMessage::Unchoke = received {
             break;
         }
     }
 
-    let piece_data = session
-        .download_piece(piece_index, piece_length)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
+    let piece_data = session.download_piece(piece_index, piece_length).await?;
 
     // Verify piece hash
     let computed_hash = Sha1::digest(&piece_data);
     let expected_hash = &info.pieces[piece_index as usize];
     if computed_hash.as_slice() != expected_hash {
-        return Err(format!(
-            "Piece {} hash mismatch: expected {}, got {}",
-            piece_index,
-            hex::encode(expected_hash),
-            hex::encode(computed_hash)
-        )
-        .into());
+        return Err(BitTorrentError::HashMismatch {
+            index: piece_index,
+            expected: hex::encode(expected_hash),
+            got: hex::encode(computed_hash),
+        });
     }
 
     if let Some(output_path) = output {
@@ -365,7 +343,7 @@ async fn handle_magnet_download_piece(
 async fn handle_magnet_download(
     output: Option<PathBuf>,
     uri: String,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), BitTorrentError> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
     let info_hash_array = parsed_magnet.info_hash_bytes()?;
 
@@ -388,7 +366,7 @@ async fn handle_magnet_download(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> Result<(), BitTorrentError> {
     let cli = Cli::parse();
     match cli.command {
         Command::Decode { input } => handle_decode(input)?,
