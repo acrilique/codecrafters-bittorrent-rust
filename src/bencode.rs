@@ -1,4 +1,4 @@
-use crate::torrent::BitTorrentError;
+use crate::error::BitTorrentError;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1,11 +1,17 @@
 mod bencode;
+mod download;
+mod error;
+mod peer;
 mod torrent;
+mod tracker;
+mod types;
 
 use bencode::decode_bencode;
-use torrent::{
-    BitTorrentError, MagnetMetadataResult, ParsedMagnet, ParsedTorrent, PeerMessage, PeerSession,
-    SharedDownloadContext,
-};
+use download::SharedDownloadContext;
+use error::BitTorrentError;
+use peer::{PeerMessage, PeerSession};
+use torrent::{MagnetMetadataResult, ParsedMagnet, ParsedTorrent, TorrentSource};
+use types::PeerAddr;
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
@@ -117,7 +123,7 @@ fn handle_info(path: PathBuf) -> Result<(), BitTorrentError> {
                 "Tracker URL: {}\nLength: {}\nInfo Hash: {}\nPiece Length: {}\nPiece Hashes: ",
                 parsed.tracker_url,
                 parsed.info.length,
-                hex::encode(parsed.info_hash()),
+                parsed.compute_info_hash(),
                 parsed.info.piece_length,
             );
             for piece_hash in &parsed.info.pieces {
@@ -140,8 +146,14 @@ async fn handle_peers(path: PathBuf) -> Result<(), BitTorrentError> {
 
 async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), BitTorrentError> {
     let parsed = ParsedTorrent::from_file(path)?;
-    let (session, _response) = PeerSession::connect(&peer, &parsed.info_hash_array()?).await?;
-    println!("Peer ID: {}", hex::encode(session.peer_id()));
+    let peer_addr: PeerAddr = peer.parse()?;
+    let (session, _response) = PeerSession::connect(
+        &peer_addr,
+        &parsed.compute_info_hash(),
+        parsed.info.num_pieces(),
+    )
+    .await?;
+    println!("Peer ID: {}", session.peer_id());
     Ok(())
 }
 
@@ -164,7 +176,12 @@ async fn handle_download_piece(
         return Err(BitTorrentError::NoPeers);
     }
 
-    let mut session = PeerSession::new(&peers[0], &parsed.info_hash_array()?).await?;
+    let mut session = PeerSession::ready_to_download(
+        &peers[0],
+        &parsed.compute_info_hash(),
+        parsed.info.num_pieces(),
+    )
+    .await?;
 
     let piece_length: u32 = parsed
         .info
@@ -237,12 +254,12 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), BitTorrentError> {
     if supports_extensions {
         let ext_result = session.extension_handshake().await?;
 
-        println!("Peer ID: {}", hex::encode(session.peer_id()));
+        println!("Peer ID: {}", session.peer_id());
         if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
             println!("Peer Metadata Extension ID: {}", ut_metadata_id);
         }
     } else {
-        println!("Peer ID: {}", hex::encode(session.peer_id()));
+        println!("Peer ID: {}", session.peer_id());
     }
 
     Ok(())
@@ -368,7 +385,7 @@ async fn handle_magnet_download(
     uri: String,
 ) -> Result<(), BitTorrentError> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
-    let info_hash_array = parsed_magnet.info_hash_bytes()?;
+    let info_hash = *parsed_magnet.info_hash_ref();
 
     let MagnetMetadataResult {
         session: _,
@@ -376,7 +393,7 @@ async fn handle_magnet_download(
         parsed_magnet,
     } = ParsedMagnet::parse(&uri)?.fetch_metadata().await?;
 
-    let shared = Arc::new(SharedDownloadContext::from_info(&info, info_hash_array));
+    let shared = Arc::new(SharedDownloadContext::from_info(&info, info_hash));
     let peers = parsed_magnet.get_peers().await?;
 
     let full_data = shared.download_all(peers).await?;
