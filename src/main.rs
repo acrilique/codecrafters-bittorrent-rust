@@ -106,6 +106,15 @@ enum Command {
         /// Piece index to be downloaded
         piece_index: u32,
     },
+    /// Download a file using a magnet link
+    #[command(name = "magnet_download")]
+    MagnetDownload {
+        /// Output file path
+        #[arg(long = "output", short = 'o')]
+        output: Option<PathBuf>,
+        /// Magnet URI string
+        uri: String,
+    },
 }
 
 fn handle_decode(input: String) -> Result<(), Box<dyn Error>> {
@@ -301,13 +310,13 @@ fn assemble_pieces(
     Ok(full_data)
 }
 
-async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), Box<dyn Error>> {
-    let path_display = path.display().to_string();
-    let parsed = ParsedTorrent::from_file(path)?;
-    let shared = Arc::new(SharedDownloadContext::from_torrent(&parsed));
+/// Downloads all pieces using the provided shared context and peers.
+/// Returns the assembled file data.
+async fn download_all_pieces(
+    shared: Arc<SharedDownloadContext>,
+    peers: Vec<String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let num_pieces = shared.num_pieces;
-
-    let peers = parsed.get_peers().await?;
 
     let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u32>(num_pieces);
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(num_pieces);
@@ -393,7 +402,17 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
     }
 
     let completed = shared.completed_pieces.lock().await;
-    let full_data = assemble_pieces(&completed, num_pieces, shared.total_length)?;
+    assemble_pieces(&completed, num_pieces, shared.total_length)
+}
+
+async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), Box<dyn Error>> {
+    let path_display = path.display().to_string();
+    let parsed = ParsedTorrent::from_file(path)?;
+    let shared = Arc::new(SharedDownloadContext::from_torrent(&parsed));
+
+    let peers = parsed.get_peers().await?;
+
+    let full_data = download_all_pieces(shared, peers).await?;
 
     let output_path = output.unwrap_or_else(|| PathBuf::from(&parsed.info.name));
     tokio::fs::write(&output_path, &full_data).await?;
@@ -636,6 +655,39 @@ async fn handle_magnet_download_piece(
     Ok(())
 }
 
+async fn handle_magnet_download(output: Option<PathBuf>, uri: String) -> Result<(), Box<dyn Error>> {
+    let MagnetMetadataResult {
+        session: _,
+        info,
+        parsed_magnet,
+    } = fetch_magnet_metadata(&uri).await?;
+
+    // Convert hex info_hash to bytes
+    let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
+    let info_hash_array: [u8; 20] = info_hash_bytes
+        .try_into()
+        .map_err(|_| "Info hash must be 20 bytes")?;
+
+    // Create shared context from info
+    let shared = Arc::new(SharedDownloadContext::from_info(&info, info_hash_array));
+
+    // Get peers from tracker
+    let peers =
+        get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, info.length as u64)
+            .await?;
+    if peers.is_empty() {
+        return Err("No peers available from tracker".into());
+    }
+
+    let full_data = download_all_pieces(shared, peers).await?;
+
+    let output_path = output.unwrap_or_else(|| PathBuf::from(&info.name));
+    tokio::fs::write(&output_path, &full_data).await?;
+    println!("Downloaded {} to {}.", info.name, output_path.display());
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
@@ -658,6 +710,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             uri,
             piece_index,
         } => handle_magnet_download_piece(output, uri, piece_index).await?,
+        Command::MagnetDownload { output, uri } => handle_magnet_download(output, uri).await?,
     }
     Ok(())
 }

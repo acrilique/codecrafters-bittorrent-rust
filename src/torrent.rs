@@ -1093,7 +1093,7 @@ impl PeerSession {
     ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         const METADATA_PIECE_SIZE: u64 = 16384; // 16 KiB per BEP 9
 
-        let num_pieces = ((metadata_size + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE) as u32;
+        let num_pieces = metadata_size.div_ceil(METADATA_PIECE_SIZE) as u32;
 
         // For single piece, just do a simple request-response
         if num_pieces == 1 {
@@ -1169,6 +1169,17 @@ impl SharedDownloadContext {
             num_pieces: parsed.info.num_pieces(),
             total_length: parsed.info.length as u64,
             nominal_piece_length: parsed.info.piece_length as u64,
+            completed_pieces: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn from_info(info: &TorrentInfo, info_hash: [u8; 20]) -> Self {
+        Self {
+            info_hash,
+            pieces_hashes: Arc::new(info.pieces.clone()),
+            num_pieces: info.num_pieces(),
+            total_length: info.length as u64,
+            nominal_piece_length: info.piece_length as u64,
             completed_pieces: Arc::new(Mutex::new(HashMap::new())),
         }
     }
