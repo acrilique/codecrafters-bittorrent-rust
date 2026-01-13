@@ -488,20 +488,23 @@ pub fn parse_torrent_file(path: PathBuf) -> Result<ParsedTorrent, BitTorrentErro
     Err(BitTorrentError::MalformedTorrent)
 }
 
-pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Error>> {
+/// Get peers from trackers using raw parameters (reusable for both torrent files and magnet links)
+pub async fn get_peers_from_tracker(
+    tracker_urls: &[String],
+    info_hash: &[u8; 20],
+    left: u64,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let client = Client::new();
 
-    // TODO: Generate a peer_id at startup for download commands.
     let url_params = format!(
         "?info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left={}&compact=1",
-        urlencoding::encode_binary(&parsed.info_hash()),
+        urlencoding::encode_binary(info_hash),
         "00112233445566778899", // Fixed 20-byte Peer ID for now
-        parsed.info.length
+        left
     );
 
     // Filter for HTTP/HTTPS trackers
-    let http_trackers: Vec<&String> = parsed
-        .tracker_urls
+    let http_trackers: Vec<&String> = tracker_urls
         .iter()
         .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
         .collect();
@@ -515,20 +518,48 @@ pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Er
             Ok(response) => match response.bytes().await {
                 Ok(response_bytes) => {
                     let mut slice: &[u8] = &response_bytes;
-                    if let Ok(decoded) = decode_bencode(&mut slice)
-                        && let BencodeValue::Dictionary(dict) = decoded
-                        && let Some(BencodeValue::ByteString(peers)) = dict.get(b"peers".as_slice())
-                    {
-                        let mut peer_list = Vec::new();
-                        for chunk in peers.chunks(6) {
-                            if chunk.len() < 6 {
+                    match decode_bencode(&mut slice) {
+                        Ok(BencodeValue::Dictionary(dict)) => {
+                            // Check for tracker error response
+                            if let Some(BencodeValue::ByteString(failure)) =
+                                dict.get(b"failure reason".as_slice())
+                            {
+                                last_error = Some(
+                                    format!(
+                                        "Tracker error: {}",
+                                        String::from_utf8_lossy(failure)
+                                    )
+                                    .into(),
+                                );
                                 continue;
                             }
-                            let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
-                            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-                            peer_list.push(format!("{}:{}", ip, port));
+
+                            if let Some(BencodeValue::ByteString(peers)) =
+                                dict.get(b"peers".as_slice())
+                            {
+                                let mut peer_list = Vec::new();
+                                for chunk in peers.chunks(6) {
+                                    if chunk.len() < 6 {
+                                        continue;
+                                    }
+                                    let ip = format!(
+                                        "{}.{}.{}.{}",
+                                        chunk[0], chunk[1], chunk[2], chunk[3]
+                                    );
+                                    let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+                                    peer_list.push(format!("{}:{}", ip, port));
+                                }
+                                return Ok(peer_list);
+                            } else {
+                                last_error = Some("Tracker response missing 'peers' field".into());
+                            }
                         }
-                        return Ok(peer_list);
+                        Ok(_) => {
+                            last_error = Some("Tracker response is not a dictionary".into());
+                        }
+                        Err(e) => {
+                            last_error = Some(format!("Failed to decode tracker response: {}", e).into());
+                        }
                     }
                 }
                 Err(e) => last_error = Some(Box::new(e)),
@@ -538,29 +569,15 @@ pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Er
     }
 
     // Try UDP trackers if HTTP failed or weren't available
-    let udp_trackers: Vec<&String> = parsed
-        .tracker_urls
+    let udp_trackers: Vec<&String> = tracker_urls
         .iter()
         .filter(|url| url.starts_with("udp://"))
         .collect();
 
+    let peer_id_bytes = b"00112233445566778899";
+
     for tracker_url in udp_trackers {
-        let info_hash_array: [u8; 20] = parsed
-            .info_hash()
-            .try_into()
-            .expect("Hash must be 20 bytes");
-
-        // Use the same fixed Peer ID "00112233445566778899"
-        let peer_id_bytes = b"00112233445566778899";
-
-        match get_udp_peers(
-            tracker_url,
-            &info_hash_array,
-            peer_id_bytes,
-            parsed.info.length as u64,
-        )
-        .await
-        {
+        match get_udp_peers(tracker_url, info_hash, peer_id_bytes, left).await {
             Ok(peers) => return Ok(peers),
             Err(e) => last_error = Some(e),
         }
@@ -571,6 +588,14 @@ pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Er
         return Err(e);
     }
     Err("No trackers available (HTTP or UDP)".into())
+}
+
+pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Error>> {
+    let info_hash_array: [u8; 20] = parsed
+        .info_hash()
+        .try_into()
+        .expect("Hash must be 20 bytes");
+    get_peers_from_tracker(&parsed.tracker_urls, &info_hash_array, parsed.info.length as u64).await
 }
 
 pub async fn handshake(

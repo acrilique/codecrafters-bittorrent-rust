@@ -5,8 +5,8 @@ mod torrent;
 use bencode::decode_bencode;
 use magnet::parse_magnet_uri;
 use torrent::{
-    calculate_piece_length, download_piece, get_peers, handshake, parse_torrent_file, peer_worker,
-    setup_peer_session,
+    calculate_piece_length, download_piece, get_peers, get_peers_from_tracker, handshake,
+    parse_torrent_file, peer_worker, setup_peer_session,
 };
 
 use clap::{Parser, Subcommand};
@@ -83,6 +83,12 @@ enum Command {
     /// Parse a magnet URI
     #[command(name = "magnet_parse")]
     MagnetParse {
+        /// Magnet URI string
+        uri: String,
+    },
+    /// Perform the peer handshake using a magnet URI
+    #[command(name = "magnet_handshake")]
+    MagnetHandshake {
         /// Magnet URI string
         uri: String,
     },
@@ -412,6 +418,32 @@ fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
+    let parsed_magnet = parse_magnet_uri(&uri)?;
+
+    // Convert hex info_hash to bytes
+    let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
+    let info_hash_array: [u8; 20] = info_hash_bytes
+        .try_into()
+        .map_err(|_| "Info hash must be 20 bytes")?;
+
+    // Get peers from tracker (use a non-zero value for left to indicate we want the file)
+    let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999999).await?;
+    if peers.is_empty() {
+        return Err("No peers available from tracker".into());
+    }
+
+    // Perform handshake with first peer
+    let (_stream, response) = handshake(&peers[0], &info_hash_array)
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
+
+    let peer_id = &response[48..68];
+    println!("Peer ID: {}", hex::encode(peer_id));
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
@@ -427,6 +459,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } => handle_download_piece(output, path, piece_index).await?,
         Command::Download { output, path } => handle_download(output, path).await?,
         Command::MagnetParse { uri } => handle_magnet_parse(uri)?,
+        Command::MagnetHandshake { uri } => handle_magnet_handshake(uri).await?,
     }
     Ok(())
 }
