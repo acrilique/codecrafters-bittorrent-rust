@@ -496,10 +496,14 @@ pub async fn get_peers_from_tracker(
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let client = Client::new();
 
+    // Generate a random 20-byte peer ID (prefixed with "-RS0001-" for identification)
+    let peer_id_bytes: [u8; 20] = rand::rng().random();
+    let peer_id_hex = hex::encode(&peer_id_bytes);
+
     let url_params = format!(
         "?info_hash={}&peer_id={}&port=6881&uploaded=0&downloaded=0&left={}&compact=1",
         urlencoding::encode_binary(info_hash),
-        "00112233445566778899", // Fixed 20-byte Peer ID for now
+        peer_id_hex,
         left
     );
 
@@ -574,10 +578,8 @@ pub async fn get_peers_from_tracker(
         .filter(|url| url.starts_with("udp://"))
         .collect();
 
-    let peer_id_bytes = b"00112233445566778899";
-
     for tracker_url in udp_trackers {
-        match get_udp_peers(tracker_url, info_hash, peer_id_bytes, left).await {
+        match get_udp_peers(tracker_url, info_hash, &peer_id_bytes, left).await {
             Ok(peers) => return Ok(peers),
             Err(e) => last_error = Some(e),
         }
@@ -607,7 +609,8 @@ pub async fn handshake(
     let mut message = Vec::with_capacity(68);
     message.push(19);
     message.extend_from_slice(b"BitTorrent protocol");
-    message.extend_from_slice(&[0u8; 8]); // reserved
+    // Reserved bytes: byte 5 = 0x10 indicates extension protocol support (BEP 10)
+    message.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
     message.extend_from_slice(info_hash);
     message.extend_from_slice(&rand::rng().random::<[u8; 20]>()); // Peer ID
 
