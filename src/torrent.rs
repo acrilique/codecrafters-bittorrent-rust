@@ -236,6 +236,7 @@ pub enum PeerMessageId {
     Request = 6,
     Piece = 7,
     Cancel = 8,
+    Extension = 20,
 }
 
 impl TryFrom<u8> for PeerMessageId {
@@ -252,6 +253,7 @@ impl TryFrom<u8> for PeerMessageId {
             6 => Ok(Self::Request),
             7 => Ok(Self::Piece),
             8 => Ok(Self::Cancel),
+            20 => Ok(Self::Extension),
             _ => Err(BitTorrentError::ParseError),
         }
     }
@@ -283,6 +285,11 @@ pub enum PeerMessage {
         index: u32,
         begin: u32,
         length: u32,
+    },
+    /// Extension message (BEP 10) - stored as raw payload for later processing
+    Extension {
+        ext_msg_id: u8,
+        payload: Vec<u8>,
     },
 }
 
@@ -351,6 +358,17 @@ impl PeerMessage {
                     length: req_length,
                 })
             }
+            PeerMessageId::Extension => {
+                if bytes.len() < 2 {
+                    return Err(BitTorrentError::ParseError);
+                }
+                let ext_msg_id = bytes[1];
+                let payload = bytes[2..].to_vec();
+                Ok(PeerMessage::Extension {
+                    ext_msg_id,
+                    payload,
+                })
+            }
         }
     }
 
@@ -405,6 +423,17 @@ impl PeerMessage {
                 bytes.extend(&index.to_be_bytes());
                 bytes.extend(&begin.to_be_bytes());
                 bytes.extend(&length.to_be_bytes());
+                bytes
+            }
+            PeerMessage::Extension {
+                ext_msg_id,
+                payload,
+            } => {
+                let length = (2 + payload.len()) as u32;
+                let mut bytes = length.to_be_bytes().to_vec();
+                bytes.push(PeerMessageId::Extension as u8);
+                bytes.push(*ext_msg_id);
+                bytes.extend(payload);
                 bytes
             }
         }
@@ -1036,7 +1065,9 @@ impl PeerSession {
 
     /// Receives a metadata data message and returns the piece index and raw metadata bytes.
     /// The caller should validate the hash and parse the info dictionary.
-    pub async fn receive_metadata(&mut self) -> Result<(u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
+    pub async fn receive_metadata(
+        &mut self,
+    ) -> Result<(u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
         // Our metadata extension ID is always 1 (as we sent in the extension handshake)
         const OUR_METADATA_ID: u8 = 1;
 
@@ -1127,7 +1158,8 @@ impl PeerSession {
 
             // Immediately send next request to keep pipeline full
             if let Some(next_piece) = pending_requests.pop_front() {
-                self.send_metadata_request(peer_metadata_id, next_piece).await?;
+                self.send_metadata_request(peer_metadata_id, next_piece)
+                    .await?;
                 outstanding.insert(next_piece);
             }
         }

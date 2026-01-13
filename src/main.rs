@@ -655,7 +655,10 @@ async fn handle_magnet_download_piece(
     Ok(())
 }
 
-async fn handle_magnet_download(output: Option<PathBuf>, uri: String) -> Result<(), Box<dyn Error>> {
+async fn handle_magnet_download(
+    output: Option<PathBuf>,
+    uri: String,
+) -> Result<(), Box<dyn Error>> {
     let MagnetMetadataResult {
         session: _,
         info,
@@ -672,9 +675,12 @@ async fn handle_magnet_download(output: Option<PathBuf>, uri: String) -> Result<
     let shared = Arc::new(SharedDownloadContext::from_info(&info, info_hash_array));
 
     // Get peers from tracker
-    let peers =
-        get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, info.length as u64)
-            .await?;
+    let peers = get_peers_from_tracker(
+        &parsed_magnet.trackers,
+        &info_hash_array,
+        info.length as u64,
+    )
+    .await?;
     if peers.is_empty() {
         return Err("No peers available from tracker".into());
     }
