@@ -1,12 +1,10 @@
 mod bencode;
-mod magnet;
 mod torrent;
 
-use bencode::{decode_bencode, encode_bencode, BencodeValue};
-use magnet::parse_magnet_uri;
+use bencode::{BencodeValue, decode_bencode, encode_bencode};
 use torrent::{
-    calculate_piece_length, download_piece, get_peers, get_peers_from_tracker, handshake,
-    parse_torrent_file, peer_worker, setup_peer_session,
+    ParsedMagnet, ParsedTorrent, PeerSession, PeerWorkerContext, SharedDownloadContext,
+    get_peers_from_tracker, peer_worker,
 };
 
 use std::collections::BTreeMap;
@@ -16,7 +14,6 @@ use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
 use std::{collections::HashMap, error::Error, path::PathBuf, sync::Arc};
 use thiserror::Error;
-use tokio::sync::Mutex;
 
 #[derive(Debug, Error)]
 pub enum BitTorrentError {
@@ -106,7 +103,7 @@ fn handle_decode(input: String) -> Result<(), Box<dyn Error>> {
 }
 
 fn handle_info(path: PathBuf) -> Result<(), Box<dyn Error>> {
-    match parse_torrent_file(path) {
+    match ParsedTorrent::from_file(path) {
         Ok(parsed) => {
             println!(
                 "Tracker URL: {}\nLength: {}\nInfo Hash: {}\nPiece Length: {}\nPiece Hashes: ",
@@ -125,8 +122,8 @@ fn handle_info(path: PathBuf) -> Result<(), Box<dyn Error>> {
 }
 
 async fn handle_peers(path: PathBuf) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_torrent_file(path)?;
-    let peers = get_peers(&parsed).await?;
+    let parsed = ParsedTorrent::from_file(path)?;
+    let peers = parsed.get_peers().await?;
     for peer in peers {
         println!("{}", peer);
     }
@@ -134,19 +131,17 @@ async fn handle_peers(path: PathBuf) -> Result<(), Box<dyn Error>> {
 }
 
 async fn handle_handshake(path: PathBuf, peer: String) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_torrent_file(path)?;
+    let parsed = ParsedTorrent::from_file(path)?;
     let info_hash_array: [u8; 20] = parsed
         .info_hash()
         .try_into()
         .expect("Hash must be 20 bytes");
 
-    // We ignore the stream here because this specific command only cares about the Peer ID
-    let (_stream, response) = handshake(&peer, &info_hash_array)
+    let (session, _response) = PeerSession::connect(&peer, &info_hash_array)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
-    let peer_id = &response[48..68];
-    println!("Peer ID: {}", hex::encode(peer_id));
+    println!("Peer ID: {}", hex::encode(session.peer_id()));
 
     Ok(())
 }
@@ -156,7 +151,7 @@ async fn handle_download_piece(
     path: PathBuf,
     piece_index: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_torrent_file(path)?;
+    let parsed = ParsedTorrent::from_file(path)?;
     let info_hash_array: [u8; 20] = parsed
         .info_hash()
         .try_into()
@@ -166,25 +161,23 @@ async fn handle_download_piece(
         return Err("Piece index out of bounds".into());
     }
 
-    let peers = get_peers(&parsed).await?;
+    let peers = parsed.get_peers().await?;
     if peers.is_empty() {
         return Err("No peers available from tracker".into());
     }
-    let mut stream = setup_peer_session(&peers[0], &info_hash_array)
+    let mut session = PeerSession::new(&peers[0], &info_hash_array)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
     // Calculate actual piece length (last piece may be smaller)
-    let total_length = parsed.info.length as u64;
-    let nominal_piece_length = parsed.info.piece_length as u64;
-    let piece_length =
-        calculate_piece_length(piece_index, num_pieces, total_length, nominal_piece_length);
+    let piece_length = parsed.info.piece_length(piece_index);
     // Piece lengths are always within u32 range (typically 256KB-4MB)
     let piece_length_u32: u32 = piece_length
         .try_into()
         .expect("piece_length exceeds u32::MAX");
 
-    let piece_data = download_piece(&mut stream, piece_index, piece_length_u32)
+    let piece_data = session
+        .download_piece(piece_index, piece_length_u32)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
@@ -215,167 +208,66 @@ async fn handle_download_piece(
     Ok(())
 }
 
-async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), Box<dyn Error>> {
-    let path_display = path.display().to_string();
-    let parsed = parse_torrent_file(path)?;
-    let info_hash_array: [u8; 20] = parsed
-        .info_hash()
-        .try_into()
-        .expect("Hash must be 20 bytes");
-    let num_pieces = parsed.info.num_pieces();
-    let total_length = parsed.info.length as u64;
-    let nominal_piece_length = parsed.info.piece_length as u64;
+/// Try to assign a piece to any available worker in round-robin fashion.
+/// Returns the next worker index to try and whether assignment succeeded.
+async fn try_assign_piece(
+    piece_index: u32,
+    worker_txs: &[tokio::sync::mpsc::Sender<u32>],
+    start_idx: usize,
+) -> (usize, bool) {
+    let num_workers = worker_txs.len();
+    let mut idx = start_idx;
+    for _ in 0..num_workers {
+        if worker_txs[idx].send(piece_index).await.is_ok() {
+            return ((idx + 1) % num_workers, true);
+        }
+        idx = (idx + 1) % num_workers;
+    }
+    (idx, false)
+}
 
-    let pieces_hashes = Arc::new(parsed.info.pieces.clone());
-
-    let peers = get_peers(&parsed).await?;
-
-    // Channel for retrying failed pieces
-    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u32>(num_pieces);
-
-    // Channel for workers to notify when they complete a piece
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(num_pieces);
-
-    // Create channels for each peer worker
-    let mut worker_txs: Vec<tokio::sync::mpsc::Sender<u32>> = Vec::new();
+/// Spawns peer workers and returns their channel senders and join handles.
+fn spawn_peer_workers(
+    peers: Vec<String>,
+    shared: Arc<SharedDownloadContext>,
+    retry_tx: tokio::sync::mpsc::Sender<u32>,
+    done_tx: tokio::sync::mpsc::Sender<()>,
+) -> (
+    Vec<tokio::sync::mpsc::Sender<u32>>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
+    let mut worker_txs = Vec::new();
     let mut handles = Vec::new();
 
-    // Shared storage for completed pieces
-    let completed_pieces: Arc<Mutex<HashMap<u32, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
-
-    // Spawn a worker for each peer
     for peer_addr in peers {
         let (work_tx, work_rx) = tokio::sync::mpsc::channel::<u32>(32);
         worker_txs.push(work_tx);
 
-        let info_hash = info_hash_array;
-        let pieces_hashes = Arc::clone(&pieces_hashes);
-        let completed_pieces = Arc::clone(&completed_pieces);
+        let shared = Arc::clone(&shared);
         let retry_tx = retry_tx.clone();
         let done_tx = done_tx.clone();
 
-        let handle = tokio::spawn(async move {
-            peer_worker(
+        handles.push(tokio::spawn(async move {
+            peer_worker(PeerWorkerContext {
                 peer_addr,
-                info_hash,
-                pieces_hashes,
-                num_pieces,
-                total_length,
-                nominal_piece_length,
+                shared,
                 work_rx,
                 retry_tx,
                 done_tx,
-                completed_pieces,
-            )
+            })
             .await
-        });
-        handles.push(handle);
+        }));
     }
 
-    // Drop the original senders so channels close when all workers are done
-    drop(retry_tx);
-    drop(done_tx);
+    (worker_txs, handles)
+}
 
-    // Distribute work to peers in round-robin fashion
-    let distributor_handle = tokio::spawn(async move {
-        let mut worker_idx = 0;
-        let num_workers = worker_txs.len();
-        if num_workers == 0 {
-            return Err("No workers available to distribute pieces".to_string());
-        }
-
-        // Track pieces that failed to be assigned
-        let mut failed_pieces: Vec<u32> = Vec::new();
-
-        // Send initial pieces
-        for piece_index in 0..num_pieces as u32 {
-            // Try to send to workers in round-robin, skip dead ones
-            let mut attempts = 0;
-            while attempts < num_workers {
-                if worker_txs[worker_idx].send(piece_index).await.is_ok() {
-                    break;
-                }
-                worker_idx = (worker_idx + 1) % num_workers;
-                attempts += 1;
-            }
-            if attempts >= num_workers {
-                // All workers are dead, piece cannot be assigned
-                eprintln!(
-                    "Warning: Piece {} could not be assigned - all workers unavailable",
-                    piece_index
-                );
-                failed_pieces.push(piece_index);
-            }
-            worker_idx = (worker_idx + 1) % num_workers;
-        }
-
-        // Track completion and handle retries
-        let mut completed_count = 0;
-        loop {
-            if completed_count >= num_pieces {
-                break;
-            }
-
-            tokio::select! {
-                Some(()) = done_rx.recv() => {
-                    completed_count += 1;
-                }
-                Some(piece_index) = retry_rx.recv() => {
-                    // Try to send to any available worker
-                    let mut attempts = 0;
-                    while attempts < num_workers {
-                        if worker_txs[worker_idx].send(piece_index).await.is_ok() {
-                            break;
-                        }
-                        worker_idx = (worker_idx + 1) % num_workers;
-                        attempts += 1;
-                    }
-                    if attempts >= num_workers {
-                        // All workers are dead, retry cannot be assigned
-                        eprintln!(
-                            "Warning: Retry for piece {} failed - all workers unavailable",
-                            piece_index
-                        );
-                        failed_pieces.push(piece_index);
-                    }
-                    worker_idx = (worker_idx + 1) % num_workers;
-                }
-                else => {
-                    // Both channels closed, all workers exited
-                    break;
-                }
-            }
-        }
-
-        // Close all worker channels to signal completion
-        drop(worker_txs);
-
-        // Return error if pieces were dropped
-        if !failed_pieces.is_empty() {
-            return Err(format!(
-                "Failed to assign {} piece(s): {:?}",
-                failed_pieces.len(),
-                failed_pieces
-            ));
-        }
-
-        Ok(())
-    });
-
-    // Wait for distributor and all workers to finish
-    match distributor_handle.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("Distributor error: {}", e),
-        Err(e) => eprintln!("Distributor task panicked: {}", e),
-    }
-    for handle in handles {
-        if let Err(e) = handle.await {
-            eprintln!("Worker error: {}", e);
-        }
-    }
-
-    // Verify we got all pieces
-    let completed = completed_pieces.lock().await;
+/// Assemble completed pieces into full file data.
+fn assemble_pieces(
+    completed: &HashMap<u32, Vec<u8>>,
+    num_pieces: usize,
+    total_length: u64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     if completed.len() != num_pieces {
         return Err(format!(
             "Failed to download all pieces: got {}/{}",
@@ -385,18 +277,111 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
         .into());
     }
 
-    // Assemble the full file in order
-    let mut full_data: Vec<u8> = Vec::with_capacity(total_length as usize);
+    let mut full_data = Vec::with_capacity(total_length as usize);
     for piece_index in 0..num_pieces as u32 {
         let piece_data = completed
             .get(&piece_index)
             .ok_or_else(|| format!("Missing piece {}", piece_index))?;
         full_data.extend_from_slice(piece_data);
     }
+    Ok(full_data)
+}
 
-    // Determine output path (use provided path or torrent name)
+async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), Box<dyn Error>> {
+    let path_display = path.display().to_string();
+    let parsed = ParsedTorrent::from_file(path)?;
+    let shared = Arc::new(SharedDownloadContext::from_torrent(&parsed));
+    let num_pieces = shared.num_pieces;
+
+    let peers = parsed.get_peers().await?;
+
+    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u32>(num_pieces);
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(num_pieces);
+
+    let (worker_txs, handles) = spawn_peer_workers(
+        peers,
+        Arc::clone(&shared),
+        retry_tx.clone(),
+        done_tx.clone(),
+    );
+
+    // Drop the original senders so channels close when all workers are done
+    drop(retry_tx);
+    drop(done_tx);
+
+    // Distribute work to peers in round-robin fashion
+    let distributor_handle = tokio::spawn(async move {
+        let num_workers = worker_txs.len();
+        if num_workers == 0 {
+            return Err("No workers available to distribute pieces".to_string());
+        }
+
+        let mut worker_idx = 0;
+        let mut failed_pieces = Vec::new();
+
+        // Send initial pieces
+        for piece_index in 0..num_pieces as u32 {
+            let (next_idx, success) = try_assign_piece(piece_index, &worker_txs, worker_idx).await;
+            worker_idx = next_idx;
+            if !success {
+                eprintln!(
+                    "Warning: Piece {} could not be assigned - all workers unavailable",
+                    piece_index
+                );
+                failed_pieces.push(piece_index);
+            }
+        }
+
+        // Track completion and handle retries
+        let mut completed_count = 0;
+        while completed_count < num_pieces {
+            tokio::select! {
+                Some(()) = done_rx.recv() => completed_count += 1,
+                Some(piece_index) = retry_rx.recv() => {
+                    let (next_idx, success) =
+                        try_assign_piece(piece_index, &worker_txs, worker_idx).await;
+                    worker_idx = next_idx;
+                    if !success {
+                        eprintln!(
+                            "Warning: Retry for piece {} failed - all workers unavailable",
+                            piece_index
+                        );
+                        failed_pieces.push(piece_index);
+                    }
+                }
+                else => break,
+            }
+        }
+
+        drop(worker_txs);
+
+        if !failed_pieces.is_empty() {
+            return Err(format!(
+                "Failed to assign {} piece(s): {:?}",
+                failed_pieces.len(),
+                failed_pieces
+            ));
+        }
+        Ok(())
+    });
+
+    // Wait for distributor and all workers to finish
+    if let Err(e) = distributor_handle
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        eprintln!("Distributor error: {}", e);
+    }
+    for handle in handles {
+        if let Err(e) = handle.await {
+            eprintln!("Worker error: {}", e);
+        }
+    }
+
+    let completed = shared.completed_pieces.lock().await;
+    let full_data = assemble_pieces(&completed, num_pieces, shared.total_length)?;
+
     let output_path = output.unwrap_or_else(|| PathBuf::from(&parsed.info.name));
-
     tokio::fs::write(&output_path, &full_data).await?;
     println!("Downloaded {} to {}.", path_display, output_path.display());
 
@@ -404,7 +389,7 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
 }
 
 fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
-    match parse_magnet_uri(&uri) {
+    match ParsedMagnet::parse(&uri) {
         Ok(parsed) => {
             if !parsed.trackers.is_empty() {
                 for tracker in parsed.trackers {
@@ -422,7 +407,7 @@ fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
 }
 
 async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
-    let parsed_magnet = parse_magnet_uri(&uri)?;
+    let parsed_magnet = ParsedMagnet::parse(&uri)?;
 
     // Convert hex info_hash to bytes
     let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
@@ -437,7 +422,7 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
     }
 
     // Perform handshake with first peer
-    let (mut stream, response) = handshake(&peers[0], &info_hash_array)
+    let (mut session, response) = PeerSession::connect(&peers[0], &info_hash_array)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
@@ -459,18 +444,18 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
         let msg_len = (2 + payload.len()) as u32;
         let mut ext_msg = msg_len.to_be_bytes().to_vec();
         ext_msg.push(20); // Extension message ID
-        ext_msg.push(0);  // Extension handshake ID
+        ext_msg.push(0); // Extension handshake ID
         ext_msg.extend(&payload);
 
-        stream.write_all(&ext_msg).await?;
+        session.stream_mut().write_all(&ext_msg).await?;
 
         // Read extension handshake response
         let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await?;
+        session.stream_mut().read_exact(&mut len_buf).await?;
         let msg_len = u32::from_be_bytes(len_buf) as usize;
 
         let mut msg_buf = vec![0u8; msg_len];
-        stream.read_exact(&mut msg_buf).await?;
+        session.stream_mut().read_exact(&mut msg_buf).await?;
 
         // Verify it's an extension message (ID 20) with handshake (ext ID 0)
         if msg_buf.len() >= 2 && msg_buf[0] == 20 && msg_buf[1] == 0 {
@@ -480,8 +465,7 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let peer_id = &response[48..68];
-    println!("Peer ID: {}", hex::encode(peer_id));
+    println!("Peer ID: {}", hex::encode(session.peer_id()));
 
     Ok(())
 }

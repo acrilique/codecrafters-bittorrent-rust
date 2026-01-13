@@ -1,6 +1,7 @@
 use crate::BitTorrentError;
 use crate::bencode::{BencodeValue, decode_bencode, encode_bencode};
 
+use iref::Uri;
 use rand::Rng;
 use reqwest::Client;
 use sha1::{Digest, Sha1};
@@ -34,8 +35,63 @@ pub struct ParsedTorrent {
 }
 
 impl ParsedTorrent {
+    pub fn from_file(path: PathBuf) -> Result<Self, BitTorrentError> {
+        let encoded = fs::read(path)?;
+        let decoded = decode_bencode(&mut encoded.as_slice())?;
+
+        if let BencodeValue::Dictionary(ref dict) = decoded {
+            let tracker_url = match dict.get("announce".as_bytes()) {
+                Some(BencodeValue::ByteString(bytes)) => String::from_utf8_lossy(bytes).to_string(),
+                _ => return Err(BitTorrentError::MalformedTorrent),
+            };
+
+            // Parse announce-list if present (list of lists of tracker URLs)
+            let mut tracker_urls = Vec::new();
+            if let Some(BencodeValue::List(tiers)) = dict.get(b"announce-list".as_slice()) {
+                for tier in tiers {
+                    if let BencodeValue::List(urls) = tier {
+                        for url in urls {
+                            if let BencodeValue::ByteString(bytes) = url {
+                                tracker_urls.push(String::from_utf8_lossy(bytes).to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            // If no announce-list, use the main announce URL
+            if tracker_urls.is_empty() {
+                tracker_urls.push(tracker_url.clone());
+            }
+
+            let info_value = dict
+                .get("info".as_bytes())
+                .ok_or(BitTorrentError::MalformedTorrent)?;
+
+            let info_struct = TorrentInfo::try_from(info_value)?;
+
+            return Ok(ParsedTorrent {
+                tracker_url,
+                tracker_urls,
+                info: info_struct,
+                info_dict: info_value.clone(),
+            });
+        }
+
+        Err(BitTorrentError::MalformedTorrent)
+    }
+
     pub fn info_hash(&self) -> Vec<u8> {
         Sha1::digest(encode_bencode(&self.info_dict)).to_vec()
+    }
+
+    pub async fn get_peers(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        let info_hash_array: [u8; 20] = self.info_hash().try_into().expect("Hash must be 20 bytes");
+        get_peers_from_tracker(
+            &self.tracker_urls,
+            &info_hash_array,
+            self.info.length as u64,
+        )
+        .await
     }
 }
 
@@ -50,6 +106,35 @@ impl TorrentInfo {
     /// Returns the number of pieces in the torrent
     pub fn num_pieces(&self) -> usize {
         self.pieces.len()
+    }
+
+    /// Calculates the piece length for a given piece index
+    pub fn piece_length(&self, piece_index: u32) -> u64 {
+        calculate_piece_length(
+            piece_index,
+            self.num_pieces(),
+            self.length as u64,
+            self.piece_length as u64,
+        )
+    }
+}
+
+/// Calculate piece length given the piece index and torrent metadata
+pub fn calculate_piece_length(
+    piece_index: u32,
+    num_pieces: usize,
+    total_length: u64,
+    nominal_piece_length: u64,
+) -> u64 {
+    if piece_index == num_pieces as u32 - 1 {
+        let remaining = total_length % nominal_piece_length;
+        if remaining == 0 {
+            nominal_piece_length
+        } else {
+            remaining
+        }
+    } else {
+        nominal_piece_length
     }
 }
 
@@ -312,6 +397,66 @@ impl PeerMessage {
     }
 }
 
+pub struct ParsedMagnet {
+    pub info_hash: String,
+    pub name: Option<String>,
+    pub trackers: Vec<String>,
+}
+
+impl ParsedMagnet {
+    pub fn parse(uri: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let parsed = Uri::new(uri).map_err(|e| e.to_string())?;
+
+        if parsed.scheme().as_str() != "magnet" {
+            return Err("URI scheme is not 'magnet'".into());
+        }
+
+        let mut info_hash = None;
+        let mut name = None;
+        let mut trackers = Vec::new();
+        for (key, value) in parsed
+            .query()
+            .ok_or("No query parameters found")?
+            .as_str()
+            .split('&')
+            .map(|pair| {
+                let mut split = pair.splitn(2, '=');
+                (split.next().unwrap_or(""), split.next())
+            })
+        {
+            match key {
+                "xt" => {
+                    if let Some(v) = value
+                        && v.starts_with("urn:btih:")
+                    {
+                        info_hash = Some(v["urn:btih:".len()..].to_string());
+                    }
+                }
+                "dn" => {
+                    if let Some(v) = value {
+                        name = Some(v.to_string());
+                    }
+                }
+                "tr" => {
+                    if let Some(v) = value {
+                        let decoded =
+                            urlencoding::decode(v).unwrap_or(std::borrow::Cow::Borrowed(v));
+                        trackers.push(decoded.into_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let info_hash = info_hash.ok_or("Missing 'xt' parameter with info hash")?;
+        Ok(ParsedMagnet {
+            info_hash,
+            name,
+            trackers,
+        })
+    }
+}
+
 async fn get_udp_peers(
     tracker_url: &str,
     info_hash: &[u8; 20],
@@ -443,51 +588,6 @@ async fn get_udp_peers(
     Ok(peers)
 }
 
-pub fn parse_torrent_file(path: PathBuf) -> Result<ParsedTorrent, BitTorrentError> {
-    let encoded = fs::read(path)?;
-    let decoded = decode_bencode(&mut encoded.as_slice())?;
-
-    if let BencodeValue::Dictionary(ref dict) = decoded {
-        let tracker_url = match dict.get("announce".as_bytes()) {
-            Some(BencodeValue::ByteString(bytes)) => String::from_utf8_lossy(bytes).to_string(),
-            _ => return Err(BitTorrentError::MalformedTorrent),
-        };
-
-        // Parse announce-list if present (list of lists of tracker URLs)
-        let mut tracker_urls = Vec::new();
-        if let Some(BencodeValue::List(tiers)) = dict.get(b"announce-list".as_slice()) {
-            for tier in tiers {
-                if let BencodeValue::List(urls) = tier {
-                    for url in urls {
-                        if let BencodeValue::ByteString(bytes) = url {
-                            tracker_urls.push(String::from_utf8_lossy(bytes).to_string());
-                        }
-                    }
-                }
-            }
-        }
-        // If no announce-list, use the main announce URL
-        if tracker_urls.is_empty() {
-            tracker_urls.push(tracker_url.clone());
-        }
-
-        let info_value = dict
-            .get("info".as_bytes())
-            .ok_or(BitTorrentError::MalformedTorrent)?;
-
-        let info_struct = TorrentInfo::try_from(info_value)?;
-
-        return Ok(ParsedTorrent {
-            tracker_url,
-            tracker_urls,
-            info: info_struct,
-            info_dict: info_value.clone(),
-        });
-    }
-
-    Err(BitTorrentError::MalformedTorrent)
-}
-
 /// Get peers from trackers using raw parameters (reusable for both torrent files and magnet links)
 pub async fn get_peers_from_tracker(
     tracker_urls: &[String],
@@ -528,11 +628,8 @@ pub async fn get_peers_from_tracker(
                                 dict.get(b"failure reason".as_slice())
                             {
                                 last_error = Some(
-                                    format!(
-                                        "Tracker error: {}",
-                                        String::from_utf8_lossy(failure)
-                                    )
-                                    .into(),
+                                    format!("Tracker error: {}", String::from_utf8_lossy(failure))
+                                        .into(),
                                 );
                                 continue;
                             }
@@ -561,7 +658,8 @@ pub async fn get_peers_from_tracker(
                             last_error = Some("Tracker response is not a dictionary".into());
                         }
                         Err(e) => {
-                            last_error = Some(format!("Failed to decode tracker response: {}", e).into());
+                            last_error =
+                                Some(format!("Failed to decode tracker response: {}", e).into());
                         }
                     }
                 }
@@ -591,268 +689,281 @@ pub async fn get_peers_from_tracker(
     Err("No trackers available (HTTP or UDP)".into())
 }
 
-pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Error>> {
-    let info_hash_array: [u8; 20] = parsed
-        .info_hash()
-        .try_into()
-        .expect("Hash must be 20 bytes");
-    get_peers_from_tracker(&parsed.tracker_urls, &info_hash_array, parsed.info.length as u64).await
+/// A peer session wrapping a TCP connection with BitTorrent protocol state.
+pub struct PeerSession {
+    stream: TcpStream,
+    #[allow(dead_code)]
+    info_hash: [u8; 20],
+    peer_id: [u8; 20],
 }
 
-pub async fn handshake(
-    peer_addr: &str,
-    info_hash: &[u8; 20],
-) -> Result<(TcpStream, [u8; 68]), Box<dyn Error + Send + Sync>> {
-    let mut stream = TcpStream::connect(peer_addr).await?;
+impl PeerSession {
+    /// Connects to a peer and performs the handshake.
+    /// Returns the session and the full 68-byte handshake response.
+    pub async fn connect(
+        peer_addr: &str,
+        info_hash: &[u8; 20],
+    ) -> Result<(Self, [u8; 68]), Box<dyn Error + Send + Sync>> {
+        let mut stream = TcpStream::connect(peer_addr).await?;
 
-    let mut message = Vec::with_capacity(68);
-    message.push(19);
-    message.extend_from_slice(b"BitTorrent protocol");
-    // Reserved bytes: byte 5 = 0x10 indicates extension protocol support (BEP 10)
-    message.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
-    message.extend_from_slice(info_hash);
-    message.extend_from_slice(&rand::rng().random::<[u8; 20]>()); // Peer ID
+        let mut message = Vec::with_capacity(68);
+        message.push(19);
+        message.extend_from_slice(b"BitTorrent protocol");
+        // Reserved bytes: byte 5 = 0x10 indicates extension protocol support (BEP 10)
+        message.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+        message.extend_from_slice(info_hash);
+        message.extend_from_slice(&rand::rng().random::<[u8; 20]>()); // Our Peer ID
 
-    stream.write_all(&message).await?;
+        stream.write_all(&message).await?;
 
-    let mut response = [0u8; 68];
-    stream.read_exact(&mut response).await?;
+        let mut response = [0u8; 68];
+        stream.read_exact(&mut response).await?;
 
-    if &response[28..48] != info_hash {
-        return Err("Handshake info_hash mismatch".into());
-    }
-
-    Ok((stream, response))
-}
-
-pub async fn download_piece(
-    stream: &mut TcpStream,
-    piece_index: u32,
-    piece_length: u32,
-) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-    // Pre-calculate all blocks needed for this piece
-    let mut pending_requests: VecDeque<(u32, u32)> = VecDeque::new(); // (offset, length)
-    let mut offset: u32 = 0;
-    while offset < piece_length {
-        let req_length = std::cmp::min(BLOCK_SIZE, piece_length - offset);
-        pending_requests.push_back((offset, req_length));
-        offset += req_length;
-    }
-
-    let mut outstanding: HashSet<u32> = HashSet::new(); // tracks begin offsets in flight
-    let mut received_blocks: HashMap<u32, Vec<u8>> = HashMap::new();
-    let mut len_buf = [0u8; 4];
-
-    // Send initial burst of requests (up to PIPELINE_SIZE)
-    while outstanding.len() < PIPELINE_SIZE && !pending_requests.is_empty() {
-        let (begin, length) = pending_requests.pop_front().unwrap();
-        let request_message = PeerMessage::Request {
-            index: piece_index,
-            begin,
-            length,
-        }
-        .to_bytes();
-        stream.write_all(&request_message).await?;
-        outstanding.insert(begin);
-    }
-
-    // Receive responses and keep pipeline full
-    while !outstanding.is_empty() {
-        stream.read_exact(&mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-        // Handle keep-alive messages (length 0)
-        if msg_len == 0 {
-            continue;
+        if &response[28..48] != info_hash {
+            return Err("Handshake info_hash mismatch".into());
         }
 
-        // Validate message length to prevent malicious allocations
-        if msg_len > MAX_MSG_LEN {
-            return Err(
-                format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
-            );
+        let mut peer_id = [0u8; 20];
+        peer_id.copy_from_slice(&response[48..68]);
+
+        let session = Self {
+            stream,
+            info_hash: *info_hash,
+            peer_id,
+        };
+
+        Ok((session, response))
+    }
+
+    /// Creates a ready-to-use session: handshake, bitfield, interested, and unchoke.
+    pub async fn new(
+        peer_addr: &str,
+        info_hash: &[u8; 20],
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let (mut session, _response) = Self::connect(peer_addr, info_hash).await?;
+
+        // Wait for Bitfield message, skipping keep-alives and other messages
+        loop {
+            let received = session.read_message().await?;
+            match received {
+                PeerMessage::Bitfield { .. } => break,
+                PeerMessage::Have { .. } => continue,
+                PeerMessage::Choke => continue,
+                PeerMessage::Unchoke => continue,
+                _ => continue,
+            }
         }
 
-        let mut buf = vec![0u8; msg_len];
-        stream.read_exact(&mut buf).await?;
+        // Send Interested message
+        session.send_message(&PeerMessage::Interested).await?;
 
-        let received = PeerMessage::from_bytes(&buf)
-            .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() })?;
-        match received {
-            PeerMessage::Piece {
-                index,
+        // Wait for Unchoke message
+        loop {
+            let received = session.read_message().await?;
+            match received {
+                PeerMessage::Unchoke => break,
+                PeerMessage::Choke => continue,
+                PeerMessage::Have { .. } => continue,
+                PeerMessage::Bitfield { .. } => continue,
+                _ => continue,
+            }
+        }
+
+        Ok(session)
+    }
+
+    /// Returns the peer's ID from the handshake.
+    pub fn peer_id(&self) -> &[u8; 20] {
+        &self.peer_id
+    }
+
+    /// Returns the info hash for this session.
+    #[allow(dead_code)]
+    pub fn info_hash(&self) -> &[u8; 20] {
+        &self.info_hash
+    }
+
+    /// Returns a mutable reference to the underlying stream.
+    pub fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    /// Sends a peer message.
+    pub async fn send_message(
+        &mut self,
+        msg: &PeerMessage,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.stream.write_all(&msg.to_bytes()).await?;
+        Ok(())
+    }
+
+    /// Reads the next peer message, skipping keep-alive messages.
+    pub async fn read_message(&mut self) -> Result<PeerMessage, Box<dyn Error + Send + Sync>> {
+        let mut len_buf = [0u8; 4];
+        loop {
+            self.stream.read_exact(&mut len_buf).await?;
+            let msg_len = u32::from_be_bytes(len_buf) as usize;
+
+            if msg_len == 0 {
+                continue; // Skip keep-alive
+            }
+
+            if msg_len > MAX_MSG_LEN {
+                return Err(
+                    format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
+                );
+            }
+
+            let mut buf = vec![0u8; msg_len];
+            self.stream.read_exact(&mut buf).await?;
+
+            return PeerMessage::from_bytes(&buf)
+                .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() });
+        }
+    }
+
+    /// Downloads a piece from the peer.
+    pub async fn download_piece(
+        &mut self,
+        piece_index: u32,
+        piece_length: u32,
+    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        // Pre-calculate all blocks needed for this piece
+        let mut pending_requests: VecDeque<(u32, u32)> = VecDeque::new();
+        let mut offset: u32 = 0;
+        while offset < piece_length {
+            let req_length = std::cmp::min(BLOCK_SIZE, piece_length - offset);
+            pending_requests.push_back((offset, req_length));
+            offset += req_length;
+        }
+
+        let mut outstanding: HashSet<u32> = HashSet::new();
+        let mut received_blocks: HashMap<u32, Vec<u8>> = HashMap::new();
+
+        // Send initial burst of requests (up to PIPELINE_SIZE)
+        while outstanding.len() < PIPELINE_SIZE && !pending_requests.is_empty() {
+            let (begin, length) = pending_requests.pop_front().unwrap();
+            self.send_message(&PeerMessage::Request {
+                index: piece_index,
                 begin,
-                block,
-            } => {
-                if index != piece_index {
-                    return Err("Received piece for wrong index".into());
-                }
-                if !outstanding.remove(&begin) {
-                    return Err("Received unexpected block".into());
-                }
-                received_blocks.insert(begin, block);
+                length,
+            })
+            .await?;
+            outstanding.insert(begin);
+        }
 
-                // Immediately send next request to keep pipeline full
-                if let Some((next_begin, next_length)) = pending_requests.pop_front() {
-                    let request_message = PeerMessage::Request {
-                        index: piece_index,
-                        begin: next_begin,
-                        length: next_length,
+        // Receive responses and keep pipeline full
+        while !outstanding.is_empty() {
+            let received = self.read_message().await?;
+            match received {
+                PeerMessage::Piece {
+                    index,
+                    begin,
+                    block,
+                } => {
+                    if index != piece_index {
+                        return Err("Received piece for wrong index".into());
                     }
-                    .to_bytes();
-                    stream.write_all(&request_message).await?;
-                    outstanding.insert(next_begin);
+                    if !outstanding.remove(&begin) {
+                        return Err("Received unexpected block".into());
+                    }
+                    received_blocks.insert(begin, block);
+
+                    // Immediately send next request to keep pipeline full
+                    if let Some((next_begin, next_length)) = pending_requests.pop_front() {
+                        self.send_message(&PeerMessage::Request {
+                            index: piece_index,
+                            begin: next_begin,
+                            length: next_length,
+                        })
+                        .await?;
+                        outstanding.insert(next_begin);
+                    }
                 }
-            }
-            PeerMessage::Choke => {
-                return Err("Peer choked us during download".into());
-            }
-            _ => {
-                // Ignore other messages (e.g., Have, Bitfield updates) and continue
-                continue;
+                PeerMessage::Choke => {
+                    return Err("Peer choked us during download".into());
+                }
+                _ => continue,
             }
         }
-    }
 
-    // Reassemble piece data in correct order
-    let mut piece_data = Vec::with_capacity(piece_length as usize);
-    offset = 0;
-    while offset < piece_length {
-        let block = received_blocks
-            .remove(&offset)
-            .ok_or("Missing block during reassembly")?;
-        offset += block.len() as u32;
-        piece_data.extend(block);
-    }
-
-    Ok(piece_data)
-}
-
-/// Reads the next peer message, skipping keep-alive messages (length 0).
-async fn read_peer_message(
-    stream: &mut TcpStream,
-) -> Result<PeerMessage, Box<dyn Error + Send + Sync>> {
-    let mut len_buf = [0u8; 4];
-    loop {
-        stream.read_exact(&mut len_buf).await?;
-        let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-        // Skip keep-alive messages (length 0)
-        if msg_len == 0 {
-            continue;
+        // Reassemble piece data in correct order
+        let mut piece_data = Vec::with_capacity(piece_length as usize);
+        offset = 0;
+        while offset < piece_length {
+            let block = received_blocks
+                .remove(&offset)
+                .ok_or("Missing block during reassembly")?;
+            offset += block.len() as u32;
+            piece_data.extend(block);
         }
 
-        // Validate message length to prevent malicious allocations
-        if msg_len > MAX_MSG_LEN {
-            return Err(
-                format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
-            );
-        }
-
-        let mut buf = vec![0u8; msg_len];
-        stream.read_exact(&mut buf).await?;
-
-        return PeerMessage::from_bytes(&buf)
-            .map_err(|e| -> Box<dyn Error + Send + Sync> { e.to_string().into() });
+        Ok(piece_data)
     }
 }
 
-/// Sets up a peer connection: handshake, bitfield, interested, and unchoke.
-/// Returns the ready-to-use stream on success.
-pub async fn setup_peer_session(
-    peer_addr: &str,
-    info_hash: &[u8; 20],
-) -> Result<TcpStream, Box<dyn Error + Send + Sync>> {
-    let (mut stream, _response) = handshake(peer_addr, info_hash).await?;
-
-    // Wait for Bitfield message, skipping keep-alives and other messages
-    loop {
-        let received = read_peer_message(&mut stream).await?;
-        match received {
-            PeerMessage::Bitfield { .. } => break,
-            // Skip Have and other informational messages
-            PeerMessage::Have { .. } => continue,
-            PeerMessage::Choke => continue,
-            PeerMessage::Unchoke => continue,
-            _ => continue,
-        }
-    }
-
-    // Send Interested message
-    let message = PeerMessage::Interested.to_bytes();
-    stream.write_all(&message).await?;
-
-    // Wait for Unchoke message, skipping keep-alives and other messages
-    loop {
-        let received = read_peer_message(&mut stream).await?;
-        match received {
-            PeerMessage::Unchoke => break,
-            PeerMessage::Choke => {
-                // Peer choked us, keep waiting (they might unchoke later)
-                continue;
-            }
-            // Skip Have, Bitfield updates, and other informational messages
-            PeerMessage::Have { .. } => continue,
-            PeerMessage::Bitfield { .. } => continue,
-            _ => continue,
-        }
-    }
-
-    Ok(stream)
+/// Shared context for all peer workers (immutable data)
+pub struct SharedDownloadContext {
+    pub info_hash: [u8; 20],
+    pub pieces_hashes: Arc<Vec<[u8; 20]>>,
+    pub num_pieces: usize,
+    pub total_length: u64,
+    pub nominal_piece_length: u64,
+    pub completed_pieces: Arc<Mutex<HashMap<u32, Vec<u8>>>>,
 }
 
-/// Calculates the piece length for a given piece index
-pub fn calculate_piece_length(
-    piece_index: u32,
-    num_pieces: usize,
-    total_length: u64,
-    nominal_piece_length: u64,
-) -> u64 {
-    if piece_index == num_pieces as u32 - 1 {
-        let remaining = total_length % nominal_piece_length;
-        if remaining == 0 {
-            nominal_piece_length
-        } else {
-            remaining
+impl SharedDownloadContext {
+    pub fn from_torrent(parsed: &ParsedTorrent) -> Self {
+        Self {
+            info_hash: parsed
+                .info_hash()
+                .try_into()
+                .expect("Hash must be 20 bytes"),
+            pieces_hashes: Arc::new(parsed.info.pieces.clone()),
+            num_pieces: parsed.info.num_pieces(),
+            total_length: parsed.info.length as u64,
+            nominal_piece_length: parsed.info.piece_length as u64,
+            completed_pieces: Arc::new(Mutex::new(HashMap::new())),
         }
-    } else {
-        nominal_piece_length
     }
+}
+
+/// Context containing all the data needed by a peer worker
+pub struct PeerWorkerContext {
+    pub peer_addr: String,
+    pub shared: Arc<SharedDownloadContext>,
+    pub work_rx: mpsc::Receiver<u32>,
+    pub retry_tx: mpsc::Sender<u32>,
+    pub done_tx: mpsc::Sender<()>,
 }
 
 /// Worker that downloads pieces from a single peer
-pub async fn peer_worker(
-    peer_addr: String,
-    info_hash: [u8; 20],
-    pieces_hashes: Arc<Vec<[u8; 20]>>,
-    num_pieces: usize,
-    total_length: u64,
-    nominal_piece_length: u64,
-    mut work_rx: mpsc::Receiver<u32>,
-    retry_tx: mpsc::Sender<u32>,
-    done_tx: mpsc::Sender<()>,
-    completed_pieces: Arc<Mutex<HashMap<u32, Vec<u8>>>>,
-) {
+pub async fn peer_worker(mut ctx: PeerWorkerContext) {
     // Try to set up the peer session
-    let mut stream = match setup_peer_session(&peer_addr, &info_hash).await {
+    let mut session = match PeerSession::new(&ctx.peer_addr, &ctx.shared.info_hash).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to connect to peer {}: {}", peer_addr, e);
+            eprintln!("Failed to connect to peer {}: {}", ctx.peer_addr, e);
             return;
         }
     };
 
-    while let Some(piece_index) = work_rx.recv().await {
+    while let Some(piece_index) = ctx.work_rx.recv().await {
         // Check if this piece was already completed by another worker
         {
-            let completed = completed_pieces.lock().await;
+            let completed = ctx.shared.completed_pieces.lock().await;
             if completed.contains_key(&piece_index) {
                 continue;
             }
         }
 
-        let piece_length =
-            calculate_piece_length(piece_index, num_pieces, total_length, nominal_piece_length);
+        // Calculate piece length
+        let piece_length = calculate_piece_length(
+            piece_index,
+            ctx.shared.num_pieces,
+            ctx.shared.total_length,
+            ctx.shared.nominal_piece_length,
+        );
 
         // Convert piece_length to u32, re-queue if it somehow exceeds u32::MAX
         let piece_length_u32: u32 = match piece_length.try_into() {
@@ -862,47 +973,47 @@ pub async fn peer_worker(
                     "Piece {} has invalid length {} (exceeds u32::MAX), re-queuing",
                     piece_index, piece_length
                 );
-                let _ = retry_tx.send(piece_index).await;
+                let _ = ctx.retry_tx.send(piece_index).await;
                 continue;
             }
         };
 
         // Attempt to download the piece
-        match download_piece(&mut stream, piece_index, piece_length_u32).await {
+        match session.download_piece(piece_index, piece_length_u32).await {
             Ok(piece_data) => {
                 // Verify piece hash
                 let computed_hash = Sha1::digest(&piece_data);
-                let expected_hash = &pieces_hashes[piece_index as usize];
+                let expected_hash = &ctx.shared.pieces_hashes[piece_index as usize];
 
                 if computed_hash.as_slice() == expected_hash {
                     // Success! Store the piece and notify
-                    let mut completed = completed_pieces.lock().await;
+                    let mut completed = ctx.shared.completed_pieces.lock().await;
                     if let std::collections::hash_map::Entry::Vacant(e) =
                         completed.entry(piece_index)
                     {
                         e.insert(piece_data);
-                        let _ = done_tx.send(()).await;
+                        let _ = ctx.done_tx.send(()).await;
                     }
                 } else {
                     // Hash mismatch, put piece back in queue
                     eprintln!(
                         "Piece {} hash mismatch from peer {}, re-queuing",
-                        piece_index, peer_addr
+                        piece_index, ctx.peer_addr
                     );
-                    let _ = retry_tx.send(piece_index).await;
+                    let _ = ctx.retry_tx.send(piece_index).await;
                 }
             }
             Err(e) => {
                 // Download failed, put piece back in queue
                 eprintln!(
                     "Failed to download piece {} from peer {}: {}, re-queuing",
-                    piece_index, peer_addr, e
+                    piece_index, ctx.peer_addr, e
                 );
-                let _ = retry_tx.send(piece_index).await;
+                let _ = ctx.retry_tx.send(piece_index).await;
 
                 // Try to reconnect
-                match setup_peer_session(&peer_addr, &info_hash).await {
-                    Ok(s) => stream = s,
+                match PeerSession::new(&ctx.peer_addr, &ctx.shared.info_hash).await {
+                    Ok(s) => session = s,
                     Err(_) => {
                         // Can't reconnect, worker exits
                         return;
@@ -912,5 +1023,3 @@ pub async fn peer_worker(
         }
     }
 }
-
-
