@@ -19,7 +19,7 @@ impl ParsedTorrent {
 
 pub struct TorrentInfo {
     pub length: i64,
-    name: String,
+    pub name: String,
     pub piece_length: i64,
     pub pieces: Vec<u8>,
 }
