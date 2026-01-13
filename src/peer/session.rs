@@ -1,10 +1,12 @@
 //! Peer session management and communication.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 
 use crate::bencode::{BencodeValue, decode_bencode, encode_bencode};
@@ -16,8 +18,8 @@ use super::state::PeerState;
 
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
-/// Number of concurrent requests to pipeline
-pub const PIPELINE_SIZE: usize = 5;
+/// Number of concurrent requests to pipeline (higher = better throughput, but more memory)
+pub const PIPELINE_SIZE: usize = 15;
 /// Maximum peer message length to prevent malicious allocations (1 MiB)
 const MAX_MSG_LEN: usize = 1 << 20;
 
@@ -85,11 +87,16 @@ impl PeerSessionBuilder {
         self,
         peer_addr: &PeerAddr,
     ) -> Result<(PeerSession, [u8; 68]), BitTorrentError> {
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
         let info_hash = self
             .info_hash
             .ok_or_else(|| BitTorrentError::Protocol("info_hash is required".to_string()))?;
 
-        let mut stream = TcpStream::connect(peer_addr.socket_addr()).await?;
+        let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(peer_addr.socket_addr()))
+            .await
+            .map_err(|_| BitTorrentError::Timeout("TCP connect".to_string()))??;
 
         let our_peer_id = PeerId::random();
         let mut message = Vec::with_capacity(68);
@@ -106,10 +113,14 @@ impl PeerSessionBuilder {
         message.extend_from_slice(info_hash.as_bytes());
         message.extend_from_slice(our_peer_id.as_bytes());
 
-        stream.write_all(&message).await?;
+        timeout(HANDSHAKE_TIMEOUT, stream.write_all(&message))
+            .await
+            .map_err(|_| BitTorrentError::Timeout("handshake write".to_string()))??;
 
         let mut response = [0u8; 68];
-        stream.read_exact(&mut response).await?;
+        timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut response))
+            .await
+            .map_err(|_| BitTorrentError::Timeout("handshake read".to_string()))??;
 
         if &response[28..48] != info_hash.as_bytes() {
             return Err(BitTorrentError::Handshake("info_hash mismatch".to_string()));
@@ -166,34 +177,47 @@ impl PeerSession {
         info_hash: &InfoHash,
         num_pieces: usize,
     ) -> Result<Self, BitTorrentError> {
+        const BITFIELD_TIMEOUT: Duration = Duration::from_secs(10);
+        const UNCHOKE_TIMEOUT: Duration = Duration::from_secs(10);
+
         let (mut session, _response) = Self::connect(peer_addr, info_hash, num_pieces).await?;
 
         // Wait for Bitfield message, skipping keep-alives and other messages
-        loop {
-            let received = session.read_message_and_update_state().await?;
-            match received {
-                PeerMessage::Bitfield { .. } => break,
-                PeerMessage::Have { .. } => continue,
-                PeerMessage::Choke => continue,
-                PeerMessage::Unchoke => continue,
-                _ => continue,
+        let bitfield_wait = async {
+            loop {
+                let received = session.read_message_and_update_state().await?;
+                match received {
+                    PeerMessage::Bitfield { .. } => break Ok::<_, BitTorrentError>(()),
+                    PeerMessage::Have { .. } => continue,
+                    PeerMessage::Choke => continue,
+                    PeerMessage::Unchoke => continue,
+                    _ => continue,
+                }
             }
-        }
+        };
+        timeout(BITFIELD_TIMEOUT, bitfield_wait)
+            .await
+            .map_err(|_| BitTorrentError::Timeout("waiting for bitfield".to_string()))??;
 
         // Send Interested message and update our state
         session.send_interested().await?;
 
         // Wait for Unchoke message
-        loop {
-            let received = session.read_message_and_update_state().await?;
-            match received {
-                PeerMessage::Unchoke => break,
-                PeerMessage::Choke => continue,
-                PeerMessage::Have { .. } => continue,
-                PeerMessage::Bitfield { .. } => continue,
-                _ => continue,
+        let unchoke_wait = async {
+            loop {
+                let received = session.read_message_and_update_state().await?;
+                match received {
+                    PeerMessage::Unchoke => break Ok::<_, BitTorrentError>(()),
+                    PeerMessage::Choke => continue,
+                    PeerMessage::Have { .. } => continue,
+                    PeerMessage::Bitfield { .. } => continue,
+                    _ => continue,
+                }
             }
-        }
+        };
+        timeout(UNCHOKE_TIMEOUT, unchoke_wait)
+            .await
+            .map_err(|_| BitTorrentError::Timeout("waiting for unchoke".to_string()))??;
 
         Ok(session)
     }
@@ -330,6 +354,9 @@ impl PeerSession {
         piece_index: u32,
         piece_length: u32,
     ) -> Result<Vec<u8>, BitTorrentError> {
+        // Timeout for receiving each block (generous to handle slow peers)
+        const BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
         // Pre-calculate all blocks needed for this piece
         let mut pending_requests: VecDeque<(u32, u32)> = VecDeque::new();
         let mut offset: u32 = 0;
@@ -356,22 +383,22 @@ impl PeerSession {
 
         // Receive responses and keep pipeline full
         while !outstanding.is_empty() {
-            let received = self.read_message().await?;
+            let received = timeout(BLOCK_TIMEOUT, self.read_message())
+                .await
+                .map_err(|_| BitTorrentError::Timeout("waiting for block".to_string()))??;
             match received {
                 PeerMessage::Piece {
                     index,
                     begin,
                     block,
                 } => {
+                    // Skip blocks for wrong piece index (stale response from previous session)
                     if index != piece_index {
-                        return Err(BitTorrentError::Protocol(
-                            "Received piece for wrong index".to_string(),
-                        ));
+                        continue;
                     }
+                    // Skip unexpected blocks (stale response or duplicate)
                     if !outstanding.remove(&begin) {
-                        return Err(BitTorrentError::Protocol(
-                            "Received unexpected block".to_string(),
-                        ));
+                        continue;
                     }
                     received_blocks.insert(begin, block);
 
@@ -387,7 +414,38 @@ impl PeerSession {
                     }
                 }
                 PeerMessage::Choke => {
-                    return Err(BitTorrentError::PeerChoked);
+                    // Wait for unchoke with timeout instead of immediately failing
+                    self.state.on_peer_choke();
+                    let unchoke_wait = async {
+                        loop {
+                            let msg = self.read_message().await?;
+                            match msg {
+                                PeerMessage::Unchoke => {
+                                    self.state.on_peer_unchoke();
+                                    return Ok::<_, BitTorrentError>(());
+                                }
+                                PeerMessage::Piece { index, begin, block } => {
+                                    // Still receiving pieces, process them
+                                    if index == piece_index && outstanding.remove(&begin) {
+                                        received_blocks.insert(begin, block);
+                                    }
+                                }
+                                _ => continue,
+                            }
+                        }
+                    };
+                    if timeout(Duration::from_secs(10), unchoke_wait).await.is_err() {
+                        return Err(BitTorrentError::PeerChoked);
+                    }
+                    // Re-send any outstanding requests after unchoke
+                    for &offset in &outstanding {
+                        let length = std::cmp::min(BLOCK_SIZE, piece_length - offset);
+                        self.send_message(&PeerMessage::Request {
+                            index: piece_index,
+                            begin: offset,
+                            length,
+                        }).await?;
+                    }
                 }
                 _ => continue,
             }

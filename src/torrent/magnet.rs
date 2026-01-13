@@ -91,7 +91,8 @@ impl ParsedMagnet {
         &self.info_hash
     }
 
-    /// Connects to a peer and performs the handshake.
+    /// Connects to a peer that supports extensions and performs the handshake.
+    /// Tries multiple peers until one works.
     /// Returns the session, handshake response, and whether the peer supports extensions.
     pub async fn connect_peer(&self) -> Result<(PeerSession, [u8; 68], bool), BitTorrentError> {
         let peers = self.get_peers().await?;
@@ -99,22 +100,76 @@ impl ParsedMagnet {
             return Err(BitTorrentError::NoPeers);
         }
 
-        // For magnet links, we don't know num_pieces until metadata is fetched
-        let (session, response) = PeerSession::connect(&peers[0], &self.info_hash, 0).await?;
+        let mut last_error = None;
+        
+        // Try multiple peers until we find one that works and supports extensions
+        for peer in &peers {
+            // For magnet links, we don't know num_pieces until metadata is fetched
+            match PeerSession::connect(peer, &self.info_hash, 0).await {
+                Ok((session, response)) => {
+                    // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
+                    let reserved_bytes = &response[20..28];
+                    let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
+                    
+                    if supports_extensions {
+                        return Ok((session, response, true));
+                    } else {
+                        last_error = Some(BitTorrentError::NoExtensionSupport);
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                    continue;
+                }
+            }
+        }
 
-        // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
-        let reserved_bytes = &response[20..28];
-        let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
-
-        Ok((session, response, supports_extensions))
+        Err(last_error.unwrap_or(BitTorrentError::NoPeers))
     }
 
     /// Fetches torrent metadata from peers using the extension protocol.
+    /// Tries multiple peers until one successfully provides the metadata.
     /// Returns the session (ready for further use), parsed TorrentInfo, and self.
     pub async fn fetch_metadata(self) -> Result<MagnetMetadataResult, BitTorrentError> {
-        let (mut session, _response, supports_extensions) = self.connect_peer().await?;
+        let peers = self.get_peers().await?;
+        if peers.is_empty() {
+            return Err(BitTorrentError::NoPeers);
+        }
 
-        if !supports_extensions {
+        let mut last_error: Option<BitTorrentError> = None;
+
+        for peer in &peers {
+            // Try to connect and get metadata from this peer
+            match self.try_fetch_metadata_from_peer(peer).await {
+                Ok((session, info)) => {
+                    return Ok(MagnetMetadataResult {
+                        session,
+                        info,
+                        parsed_magnet: self,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("Failed to fetch metadata from {}: {}", peer, e);
+                    last_error = Some(e);
+                    continue;
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or(BitTorrentError::NoPeers))
+    }
+
+    /// Tries to fetch metadata from a specific peer.
+    async fn try_fetch_metadata_from_peer(
+        &self,
+        peer: &PeerAddr,
+    ) -> Result<(PeerSession, TorrentInfo), BitTorrentError> {
+        let (mut session, response) = PeerSession::connect(peer, &self.info_hash, 0).await?;
+
+        // Check if peer supports extensions
+        let reserved_bytes = &response[20..28];
+        if (reserved_bytes[5] & 0x10) == 0 {
             return Err(BitTorrentError::NoExtensionSupport);
         }
 
@@ -147,11 +202,7 @@ impl ParsedMagnet {
         let info_dict = decode_bencode(&mut metadata.as_slice())?;
         let info = TorrentInfo::try_from(&info_dict)?;
 
-        Ok(MagnetMetadataResult {
-            session,
-            info,
-            parsed_magnet: self,
-        })
+        Ok((session, info))
     }
 }
 

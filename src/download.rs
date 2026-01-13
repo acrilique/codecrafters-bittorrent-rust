@@ -1,6 +1,6 @@
 //! Download coordination and multi-peer management.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use sha1::{Digest, Sha1};
 use tokio::sync::{Mutex, mpsc};
@@ -76,6 +76,7 @@ impl SharedDownloadContext {
         drop(done_tx);
 
         // Distribute work to peers in round-robin fashion
+        let total_length = self.total_length;
         let distributor_handle = tokio::spawn(async move {
             let num_workers = worker_txs.len();
             if num_workers == 0 {
@@ -83,52 +84,104 @@ impl SharedDownloadContext {
             }
 
             let mut worker_idx = 0;
-            let mut failed_pieces = Vec::new();
-
-            // Send initial pieces
-            for piece_index in 0..num_pieces as u32 {
-                let (next_idx, success) =
-                    Self::try_assign_piece(piece_index, &worker_txs, worker_idx).await;
-                worker_idx = next_idx;
-                if !success {
-                    eprintln!(
-                        "Warning: Piece {} could not be assigned - all workers unavailable",
-                        piece_index
-                    );
-                    failed_pieces.push(piece_index);
-                }
-            }
+            let mut pending_pieces: std::collections::VecDeque<u32> =
+                (0..num_pieces as u32).collect();
 
             // Track completion and handle retries
             let mut completed_count = 0;
+            let mut consecutive_failures = 0;
+            const MAX_CONSECUTIVE_FAILURES: usize = 500;
+            
+            // Progress and speed tracking
+            let download_start = std::time::Instant::now();
+            let mut last_progress_report = std::time::Instant::now();
+            let mut last_progress_count = 0usize;
+            let progress_interval = std::time::Duration::from_secs(5);
+
             while completed_count < num_pieces {
+                // Try to assign pending pieces to workers
+                while let Some(&piece_index) = pending_pieces.front() {
+                    let (next_idx, success) =
+                        Self::try_assign_piece(piece_index, &worker_txs, worker_idx).await;
+                    worker_idx = next_idx;
+                    if success {
+                        pending_pieces.pop_front();
+                        consecutive_failures = 0;
+                    } else {
+                        // No workers available right now, break and wait for events
+                        break;
+                    }
+                }
+
+                // Wait for completion or retry events
                 tokio::select! {
-                    Some(()) = done_rx.recv() => completed_count += 1,
-                    Some(piece_index) = retry_rx.recv() => {
-                        let (next_idx, success) =
-                            Self::try_assign_piece(piece_index, &worker_txs, worker_idx).await;
-                        worker_idx = next_idx;
-                        if !success {
+                    Some(()) = done_rx.recv() => {
+                        completed_count += 1;
+                        consecutive_failures = 0;
+                        
+                        // Report progress periodically
+                        let elapsed = last_progress_report.elapsed();
+                        if elapsed >= progress_interval {
+                            let percent = (completed_count as f64 / num_pieces as f64) * 100.0;
+                            let downloaded_bytes = (completed_count as f64 / num_pieces as f64) * total_length as f64;
+                            
+                            // Calculate speed based on pieces downloaded since last report
+                            let pieces_since_last = completed_count - last_progress_count;
+                            let bytes_since_last = (pieces_since_last as f64 / num_pieces as f64) * total_length as f64;
+                            let speed_mbps = bytes_since_last / elapsed.as_secs_f64() / 1_000_000.0;
+                            
+                            // Calculate overall average speed
+                            let total_elapsed = download_start.elapsed().as_secs_f64();
+                            let avg_speed_mbps = if total_elapsed > 0.0 {
+                                downloaded_bytes / total_elapsed / 1_000_000.0
+                            } else {
+                                0.0
+                            };
+                            
                             eprintln!(
-                                "Warning: Retry for piece {} failed - all workers unavailable",
-                                piece_index
+                                "Progress: {:.1}% ({}/{} pieces, {:.1} MB) - {:.2} MB/s (avg: {:.2} MB/s)",
+                                percent,
+                                completed_count,
+                                num_pieces,
+                                downloaded_bytes / 1_000_000.0,
+                                speed_mbps,
+                                avg_speed_mbps
                             );
-                            failed_pieces.push(piece_index);
+                            last_progress_report = std::time::Instant::now();
+                            last_progress_count = completed_count;
                         }
                     }
-                    else => break,
+                    Some(piece_index) = retry_rx.recv() => {
+                        // Add back to pending queue
+                        pending_pieces.push_back(piece_index);
+                        consecutive_failures += 1;
+                        
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            return Err(format!(
+                                "Too many consecutive failures ({}) - likely all peers are unavailable",
+                                consecutive_failures
+                            ));
+                        }
+                    }
+                    else => {
+                        // All channels closed - check if we're done
+                        if completed_count >= num_pieces {
+                            break;
+                        }
+                        if !pending_pieces.is_empty() {
+                            return Err(format!(
+                                "All workers died with {} pieces remaining",
+                                pending_pieces.len()
+                            ));
+                        }
+                        break;
+                    }
                 }
             }
+            
+            eprintln!("Download complete: {}/{} pieces", completed_count, num_pieces);
 
             drop(worker_txs);
-
-            if !failed_pieces.is_empty() {
-                return Err(format!(
-                    "Failed to assign {} piece(s): {:?}",
-                    failed_pieces.len(),
-                    failed_pieces
-                ));
-            }
             Ok(())
         });
 
@@ -257,6 +310,8 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Failed to connect to peer {}: {}", ctx.peer_addr, e);
+            // Drain channel and re-queue all pieces before exiting
+            drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx).await;
             return;
         }
     };
@@ -324,6 +379,9 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
                 );
                 let _ = ctx.retry_tx.send(piece_index).await;
 
+                // Small backoff before reconnecting to avoid hammering the peer
+                tokio::time::sleep(Duration::from_millis(500)).await;
+
                 // Try to reconnect
                 match PeerSession::ready_to_download(
                     &ctx.peer_addr,
@@ -334,11 +392,19 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
                 {
                     Ok(s) => session = s,
                     Err(_) => {
-                        // Can't reconnect, worker exits
+                        // Can't reconnect, drain remaining work and re-queue before exiting
+                        drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx).await;
                         return;
                     }
                 }
             }
         }
+    }
+}
+
+/// Drains all pending pieces from a worker's channel and re-queues them for retry.
+async fn drain_and_requeue(work_rx: &mut mpsc::Receiver<u32>, retry_tx: &mpsc::Sender<u32>) {
+    while let Ok(piece_index) = work_rx.try_recv() {
+        let _ = retry_tx.send(piece_index).await;
     }
 }

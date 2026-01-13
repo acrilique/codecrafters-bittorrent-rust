@@ -30,14 +30,26 @@ pub async fn get_peers_from_tracker(
         left
     );
 
-    // Filter for HTTP/HTTPS trackers
+    // Try UDP trackers first (lower latency, preferred by most modern trackers)
+    let udp_trackers: Vec<&String> = tracker_urls
+        .iter()
+        .filter(|url| url.starts_with("udp://"))
+        .collect();
+
+    let mut last_error: Option<BitTorrentError> = None;
+    for tracker_url in udp_trackers {
+        match get_udp_peers(tracker_url, info_hash, &peer_id, left).await {
+            Ok(peers) => return Ok(peers),
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    // Fall back to HTTP/HTTPS trackers if UDP failed or weren't available
     let http_trackers: Vec<&String> = tracker_urls
         .iter()
         .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
         .collect();
 
-    // Try each HTTP tracker until one succeeds
-    let mut last_error: Option<BitTorrentError> = None;
     for tracker_url in http_trackers {
         let url = format!("{}{}", tracker_url, url_params);
 
@@ -90,19 +102,6 @@ pub async fn get_peers_from_tracker(
                 Err(e) => last_error = Some(BitTorrentError::Http(e)),
             },
             Err(e) => last_error = Some(BitTorrentError::Http(e)),
-        }
-    }
-
-    // Try UDP trackers if HTTP failed or weren't available
-    let udp_trackers: Vec<&String> = tracker_urls
-        .iter()
-        .filter(|url| url.starts_with("udp://"))
-        .collect();
-
-    for tracker_url in udp_trackers {
-        match get_udp_peers(tracker_url, info_hash, &peer_id, left).await {
-            Ok(peers) => return Ok(peers),
-            Err(e) => last_error = Some(e),
         }
     }
 
