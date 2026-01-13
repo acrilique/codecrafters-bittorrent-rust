@@ -995,15 +995,14 @@ impl PeerSession {
 
                 if let BencodeValue::Dictionary(dict) = ext_dict {
                     // Extract the peer's ut_metadata extension ID
-                    if let Some(BencodeValue::Dictionary(m_dict)) = dict.get(&b"m".to_vec()) {
-                        if let Some(BencodeValue::Integer(ut_metadata_id)) =
-                            m_dict.get(&b"ut_metadata".to_vec())
-                        {
-                            result.ut_metadata_id = Some(*ut_metadata_id as u8);
-                        }
+                    if let Some(BencodeValue::Dictionary(m_dict)) = dict.get(b"m".as_slice())
+                        && let Some(BencodeValue::Integer(ut_metadata_id)) =
+                            m_dict.get(b"ut_metadata".as_slice())
+                    {
+                        result.ut_metadata_id = Some(*ut_metadata_id as u8);
                     }
                     // Extract metadata_size if present
-                    if let Some(BencodeValue::Integer(size)) = dict.get(&b"metadata_size".to_vec())
+                    if let Some(BencodeValue::Integer(size)) = dict.get(b"metadata_size".as_slice())
                     {
                         result.metadata_size = Some(*size as u64);
                     }
@@ -1033,6 +1032,119 @@ impl PeerSession {
             .await?;
 
         Ok(())
+    }
+
+    /// Receives a metadata data message and returns the piece index and raw metadata bytes.
+    /// The caller should validate the hash and parse the info dictionary.
+    pub async fn receive_metadata(&mut self) -> Result<(u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
+        // Our metadata extension ID is always 1 (as we sent in the extension handshake)
+        const OUR_METADATA_ID: u8 = 1;
+
+        loop {
+            let Some(msg_buf) = self.read_raw_message().await? else {
+                continue; // Skip keep-alive
+            };
+
+            // Check if it's an extension message (ID 20) with our metadata ID
+            if msg_buf.len() >= 2
+                && msg_buf[0] == EXTENSION_MESSAGE_ID
+                && msg_buf[1] == OUR_METADATA_ID
+            {
+                // Parse the bencoded dictionary header to find where metadata starts
+                let payload = &msg_buf[2..];
+                let mut payload_slice: &[u8] = payload;
+                let header_dict = decode_bencode(&mut payload_slice)?;
+
+                // payload_slice now points to the remaining bytes (metadata content)
+                let metadata_start = payload.len() - payload_slice.len();
+                let metadata = payload[metadata_start..].to_vec();
+
+                // Validate it's a data message (msg_type = 1) and extract piece index
+                if let BencodeValue::Dictionary(dict) = header_dict
+                    && let Some(BencodeValue::Integer(msg_type)) = dict.get(b"msg_type".as_slice())
+                {
+                    if *msg_type == 1 {
+                        // msg_type 1 = data message
+                        let piece_index = dict
+                            .get(b"piece".as_slice())
+                            .and_then(|v| match v {
+                                BencodeValue::Integer(i) => Some(*i as u32),
+                                _ => None,
+                            })
+                            .ok_or("Missing piece index in metadata response")?;
+                        return Ok((piece_index, metadata));
+                    } else if *msg_type == 2 {
+                        // msg_type 2 = reject
+                        return Err("Peer rejected metadata request".into());
+                    }
+                }
+            }
+            // Other message types, skip and continue
+        }
+    }
+
+    /// Fetches all metadata pieces and returns the complete metadata.
+    /// Uses the metadata_size from the extension handshake to determine
+    /// how many 16KiB pieces to request. Uses pipelining for efficiency.
+    pub async fn fetch_metadata(
+        &mut self,
+        peer_metadata_id: u8,
+        metadata_size: u64,
+    ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+        const METADATA_PIECE_SIZE: u64 = 16384; // 16 KiB per BEP 9
+
+        let num_pieces = ((metadata_size + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE) as u32;
+
+        // For single piece, just do a simple request-response
+        if num_pieces == 1 {
+            self.send_metadata_request(peer_metadata_id, 0).await?;
+            let (_, piece_data) = self.receive_metadata().await?;
+            let mut metadata = piece_data;
+            metadata.truncate(metadata_size as usize);
+            return Ok(metadata);
+        }
+
+        // Use pipelining for multiple pieces
+        let mut pending_requests: VecDeque<u32> = (0..num_pieces).collect();
+        let mut outstanding: HashSet<u32> = HashSet::new();
+        let mut received_pieces: HashMap<u32, Vec<u8>> = HashMap::new();
+
+        // Send initial burst of requests (up to PIPELINE_SIZE)
+        while outstanding.len() < PIPELINE_SIZE && !pending_requests.is_empty() {
+            let piece = pending_requests.pop_front().unwrap();
+            self.send_metadata_request(peer_metadata_id, piece).await?;
+            outstanding.insert(piece);
+        }
+
+        // Receive responses and keep pipeline full
+        while !outstanding.is_empty() {
+            let (piece_index, piece_data) = self.receive_metadata().await?;
+
+            if !outstanding.remove(&piece_index) {
+                return Err(format!("Received unexpected metadata piece {}", piece_index).into());
+            }
+            received_pieces.insert(piece_index, piece_data);
+
+            // Immediately send next request to keep pipeline full
+            if let Some(next_piece) = pending_requests.pop_front() {
+                self.send_metadata_request(peer_metadata_id, next_piece).await?;
+                outstanding.insert(next_piece);
+            }
+        }
+
+        // Reassemble metadata in correct order
+        let mut metadata = Vec::with_capacity(metadata_size as usize);
+        for piece in 0..num_pieces {
+            let piece_data = received_pieces
+                .remove(&piece)
+                .ok_or_else(|| format!("Missing metadata piece {}", piece))?;
+            metadata.extend_from_slice(&piece_data);
+        }
+
+        // Truncate to exact metadata_size (last piece may have padding)
+        metadata.truncate(metadata_size as usize);
+
+        Ok(metadata)
     }
 }
 

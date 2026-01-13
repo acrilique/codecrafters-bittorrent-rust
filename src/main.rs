@@ -4,7 +4,7 @@ mod torrent;
 use bencode::decode_bencode;
 use torrent::{
     ParsedMagnet, ParsedTorrent, PeerSession, PeerWorkerContext, SharedDownloadContext,
-    get_peers_from_tracker, peer_worker,
+    TorrentInfo, get_peers_from_tracker, peer_worker,
 };
 
 use clap::{Parser, Subcommand};
@@ -409,8 +409,12 @@ fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
-    let parsed_magnet = ParsedMagnet::parse(&uri)?;
+/// Helper to establish a peer session from a magnet URI with extension support check.
+/// Returns the session, handshake response, and whether the peer supports extensions.
+async fn connect_magnet_peer(
+    uri: &str,
+) -> Result<(PeerSession, [u8; 68], bool), Box<dyn Error>> {
+    let parsed_magnet = ParsedMagnet::parse(uri)?;
 
     // Convert hex info_hash to bytes
     let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
@@ -418,20 +422,26 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
         .try_into()
         .map_err(|_| "Info hash must be 20 bytes")?;
 
-    // Get peers from tracker (use a non-zero value for left to indicate we want the file)
+    // Get peers from tracker
     let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999).await?;
     if peers.is_empty() {
         return Err("No peers available from tracker".into());
     }
 
     // Perform handshake with first peer
-    let (mut session, response) = PeerSession::connect(&peers[0], &info_hash_array)
+    let (session, response) = PeerSession::connect(&peers[0], &info_hash_array)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
     // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
     let reserved_bytes = &response[20..28];
     let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
+
+    Ok((session, response, supports_extensions))
+}
+
+async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
+    let (mut session, _response, supports_extensions) = connect_magnet_peer(&uri).await?;
 
     if supports_extensions {
         let ext_result = session
@@ -453,27 +463,7 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
 
 async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
-
-    // Convert hex info_hash to bytes
-    let info_hash_bytes = hex::decode(&parsed_magnet.info_hash)?;
-    let info_hash_array: [u8; 20] = info_hash_bytes
-        .try_into()
-        .map_err(|_| "Info hash must be 20 bytes")?;
-
-    // Get peers from tracker
-    let peers = get_peers_from_tracker(&parsed_magnet.trackers, &info_hash_array, 999).await?;
-    if peers.is_empty() {
-        return Err("No peers available from tracker".into());
-    }
-
-    // Perform handshake with first peer
-    let (mut session, response) = PeerSession::connect(&peers[0], &info_hash_array)
-        .await
-        .map_err(|e| -> Box<dyn Error> { e })?;
-
-    // Check if peer supports extensions
-    let reserved_bytes = &response[20..28];
-    let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
+    let (mut session, _response, supports_extensions) = connect_magnet_peer(&uri).await?;
 
     if !supports_extensions {
         return Err("Peer does not support extensions".into());
@@ -489,13 +479,43 @@ async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
         .ut_metadata_id
         .ok_or("Peer does not support ut_metadata extension")?;
 
-    // Send metadata request for piece 0
-    session
-        .send_metadata_request(ut_metadata_id, 0)
+    let metadata_size = ext_result
+        .metadata_size
+        .ok_or("Peer did not provide metadata_size")?;
+
+    // Fetch all metadata pieces
+    let metadata = session
+        .fetch_metadata(ut_metadata_id, metadata_size)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
 
-    // TODO: In later stages, we'll receive and process the metadata response here
+    // Validate hash matches the info hash from the magnet link
+    let computed_hash = Sha1::digest(&metadata);
+    let expected_hash = hex::decode(&parsed_magnet.info_hash)?;
+    if computed_hash.as_slice() != expected_hash.as_slice() {
+        return Err(format!(
+            "Metadata hash mismatch: expected {}, got {}",
+            parsed_magnet.info_hash,
+            hex::encode(computed_hash)
+        )
+        .into());
+    }
+
+    // Parse the metadata using TorrentInfo (reuses existing parsing logic)
+    let info_dict = decode_bencode(&mut metadata.as_slice())?;
+    let info = TorrentInfo::try_from(&info_dict)?;
+
+    // Print output
+    if !parsed_magnet.trackers.is_empty() {
+        println!("Tracker URL: {}", parsed_magnet.trackers[0]);
+    }
+    println!("Length: {}", info.length);
+    println!("Info Hash: {}", parsed_magnet.info_hash);
+    println!("Piece Length: {}", info.piece_length);
+    println!("Piece Hashes:");
+    for piece_hash in &info.pieces {
+        println!("{}", hex::encode(piece_hash));
+    }
 
     Ok(())
 }
