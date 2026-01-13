@@ -850,8 +850,10 @@ pub async fn peer_worker(
                 if computed_hash.as_slice() == expected_hash {
                     // Success! Store the piece and notify
                     let mut completed = completed_pieces.lock().await;
-                    if !completed.contains_key(&piece_index) {
-                        completed.insert(piece_index, piece_data);
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        completed.entry(piece_index)
+                    {
+                        e.insert(piece_data);
                         let _ = done_tx.send(()).await;
                     }
                 } else {

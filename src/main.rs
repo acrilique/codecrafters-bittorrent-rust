@@ -1,8 +1,9 @@
 mod bencode;
-mod torrent;
 mod magnet;
+mod torrent;
 
 use bencode::decode_bencode;
+use magnet::parse_magnet_uri;
 use torrent::{
     calculate_piece_length, download_piece, get_peers, handshake, parse_torrent_file, peer_worker,
     setup_peer_session,
@@ -78,6 +79,12 @@ enum Command {
         output: Option<PathBuf>,
         /// Torrent file
         path: PathBuf,
+    },
+    /// Parse a magnet URI
+    #[command(name = "magnet_parse")]
+    MagnetParse {
+        /// Magnet URI string
+        uri: String,
     },
 }
 
@@ -387,6 +394,24 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
     Ok(())
 }
 
+fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
+    match parse_magnet_uri(&uri) {
+        Ok(parsed) => {
+            if !parsed.trackers.is_empty() {
+                for tracker in parsed.trackers {
+                    println!("Tracker URL: {}", tracker);
+                }
+            }
+            println!("Info Hash: {}", parsed.info_hash);
+            if let Some(name) = parsed.name {
+                println!("Name: {}", name);
+            }
+        }
+        Err(e) => eprintln!("Error parsing magnet URI: {}", e),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
@@ -401,6 +426,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             piece_index,
         } => handle_download_piece(output, path, piece_index).await?,
         Command::Download { output, path } => handle_download(output, path).await?,
+        Command::MagnetParse { uri } => handle_magnet_parse(uri)?,
     }
     Ok(())
 }
