@@ -40,45 +40,50 @@ impl fmt::Display for BencodeValue {
     }
 }
 
+/// Encodes a BencodeValue into bytes
 pub fn encode_bencode(value: &BencodeValue) -> Vec<u8> {
+    let mut buf = Vec::new();
+    encode_into(value, &mut buf);
+    buf
+}
+
+/// Encodes a BencodeValue into an existing buffer (avoids allocations)
+fn encode_into(value: &BencodeValue, buf: &mut Vec<u8>) {
     match value {
-        BencodeValue::ByteString(v) => encode_string(v),
-        BencodeValue::Integer(v) => encode_int(*v),
-        BencodeValue::List(v) => encode_list(v),
-        BencodeValue::Dictionary(v) => encode_dict(v),
+        BencodeValue::ByteString(v) => encode_string_into(v, buf),
+        BencodeValue::Integer(v) => encode_int_into(*v, buf),
+        BencodeValue::List(v) => encode_list_into(v, buf),
+        BencodeValue::Dictionary(v) => encode_dict_into(v, buf),
     }
 }
 
-fn encode_int(int: i64) -> Vec<u8> {
-    format!("i{}e", int).into_bytes()
+fn encode_int_into(int: i64, buf: &mut Vec<u8>) {
+    buf.push(b'i');
+    buf.extend_from_slice(int.to_string().as_bytes());
+    buf.push(b'e');
 }
 
-fn encode_string(string: &[u8]) -> Vec<u8> {
-    let mut result: Vec<u8> = vec![];
-    result.extend_from_slice(format!("{}:", string.len()).as_bytes());
-    result.extend_from_slice(string);
-    result
+fn encode_string_into(string: &[u8], buf: &mut Vec<u8>) {
+    buf.extend_from_slice(string.len().to_string().as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(string);
 }
 
-fn encode_list(list: &[BencodeValue]) -> Vec<u8> {
-    let mut result: Vec<u8> = vec![];
-    result.push(b'l');
+fn encode_list_into(list: &[BencodeValue], buf: &mut Vec<u8>) {
+    buf.push(b'l');
     for element in list {
-        result.append(&mut encode_bencode(element));
+        encode_into(element, buf);
     }
-    result.push(b'e');
-    result
+    buf.push(b'e');
 }
 
-fn encode_dict(dict: &BTreeMap<Vec<u8>, BencodeValue>) -> Vec<u8> {
-    let mut result: Vec<u8> = vec![];
-    result.push(b'd');
+fn encode_dict_into(dict: &BTreeMap<Vec<u8>, BencodeValue>, buf: &mut Vec<u8>) {
+    buf.push(b'd');
     for (key, value) in dict {
-        result.append(&mut encode_string(key.as_slice()));
-        result.append(&mut encode_bencode(value));
+        encode_string_into(key.as_slice(), buf);
+        encode_into(value, buf);
     }
-    result.push(b'e');
-    result
+    buf.push(b'e');
 }
 
 pub fn decode_bencode(encoded_value: &mut &[u8]) -> Result<BencodeValue, BitTorrentError> {

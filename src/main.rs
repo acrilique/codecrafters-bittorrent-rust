@@ -9,12 +9,7 @@ use torrent::{
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
-use std::{
-    collections::{HashMap, VecDeque},
-    error::Error,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, error::Error, path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -103,11 +98,9 @@ fn handle_info(path: PathBuf) -> Result<(), Box<dyn Error>> {
                 hex::encode(parsed.info_hash()),
                 parsed.info.piece_length,
             );
-            parsed
-                .info
-                .pieces
-                .chunks(20)
-                .for_each(|p| println!("{}", hex::encode(p)));
+            for piece_hash in &parsed.info.pieces {
+                println!("{}", hex::encode(piece_hash));
+            }
         }
         Err(e) => eprintln!("Error parsing torrent file: {e}"),
     }
@@ -151,7 +144,7 @@ async fn handle_download_piece(
         .info_hash()
         .try_into()
         .expect("Hash must be 20 bytes");
-    let num_pieces = parsed.info.pieces.chunks(20).count();
+    let num_pieces = parsed.info.num_pieces();
     if piece_index as usize >= num_pieces {
         return Err("Piece index out of bounds".into());
     }
@@ -180,8 +173,7 @@ async fn handle_download_piece(
 
     // Verify piece hash
     let computed_hash = Sha1::digest(&piece_data);
-    let expected_hash =
-        &parsed.info.pieces[piece_index as usize * 20..(piece_index as usize + 1) * 20];
+    let expected_hash = &parsed.info.pieces[piece_index as usize];
     if computed_hash.as_slice() != expected_hash {
         return Err(format!(
             "Piece {} hash mismatch: expected {}, got {}",
@@ -213,45 +205,37 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
         .info_hash()
         .try_into()
         .expect("Hash must be 20 bytes");
-    let num_pieces = parsed.info.pieces.chunks(20).count();
+    let num_pieces = parsed.info.num_pieces();
     let total_length = parsed.info.length as u64;
     let nominal_piece_length = parsed.info.piece_length as u64;
 
-    // Extract piece hashes into a Vec for shared access
-    let pieces_hashes: Vec<[u8; 20]> = parsed
-        .info
-        .pieces
-        .chunks(20)
-        .filter(|chunk| chunk.len() == 20)
-        .map(|chunk| {
-            let mut arr = [0u8; 20];
-            arr.copy_from_slice(chunk);
-            arr
-        })
-        .collect();
-    if pieces_hashes.len() != num_pieces {
-        return Err("Malformed piece hashes in torrent info".into());
-    }
-    let pieces_hashes = Arc::new(pieces_hashes);
+    let pieces_hashes = Arc::new(parsed.info.pieces.clone());
 
     let peers = get_peers(&parsed).await?;
 
-    // Initialize work queue with all piece indices
-    let work_queue: Arc<Mutex<VecDeque<u32>>> =
-        Arc::new(Mutex::new((0..num_pieces as u32).collect()));
+    // Channel for retrying failed pieces
+    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u32>(num_pieces);
+
+    // Channel for workers to notify when they complete a piece
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(num_pieces);
+
+    // Create channels for each peer worker
+    let mut worker_txs: Vec<tokio::sync::mpsc::Sender<u32>> = Vec::new();
+    let mut handles = Vec::new();
 
     // Shared storage for completed pieces
     let completed_pieces: Arc<Mutex<HashMap<u32, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let completed_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
 
     // Spawn a worker for each peer
-    let mut handles = Vec::new();
     for peer_addr in peers {
+        let (work_tx, work_rx) = tokio::sync::mpsc::channel::<u32>(32);
+        worker_txs.push(work_tx);
+
         let info_hash = info_hash_array;
         let pieces_hashes = Arc::clone(&pieces_hashes);
-        let work_queue = Arc::clone(&work_queue);
         let completed_pieces = Arc::clone(&completed_pieces);
-        let completed_count = Arc::clone(&completed_count);
+        let retry_tx = retry_tx.clone();
+        let done_tx = done_tx.clone();
 
         let handle = tokio::spawn(async move {
             peer_worker(
@@ -261,16 +245,78 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
                 num_pieces,
                 total_length,
                 nominal_piece_length,
-                work_queue,
+                work_rx,
+                retry_tx,
+                done_tx,
                 completed_pieces,
-                completed_count,
             )
             .await
         });
         handles.push(handle);
     }
 
-    // Wait for all workers to finish
+    // Drop the original senders so channels close when all workers are done
+    drop(retry_tx);
+    drop(done_tx);
+
+    // Distribute work to peers in round-robin fashion
+    let distributor_handle = tokio::spawn(async move {
+        let mut worker_idx = 0;
+        let num_workers = worker_txs.len();
+        if num_workers == 0 {
+            return;
+        }
+
+        // Send initial pieces
+        for piece_index in 0..num_pieces as u32 {
+            // Try to send to workers in round-robin, skip dead ones
+            let mut attempts = 0;
+            while attempts < num_workers {
+                if worker_txs[worker_idx].send(piece_index).await.is_ok() {
+                    break;
+                }
+                worker_idx = (worker_idx + 1) % num_workers;
+                attempts += 1;
+            }
+            worker_idx = (worker_idx + 1) % num_workers;
+        }
+
+        // Track completion and handle retries
+        let mut completed_count = 0;
+        loop {
+            if completed_count >= num_pieces {
+                break;
+            }
+
+            tokio::select! {
+                Some(()) = done_rx.recv() => {
+                    completed_count += 1;
+                }
+                Some(piece_index) = retry_rx.recv() => {
+                    // Try to send to any available worker
+                    let mut attempts = 0;
+                    while attempts < num_workers {
+                        if worker_txs[worker_idx].send(piece_index).await.is_ok() {
+                            break;
+                        }
+                        worker_idx = (worker_idx + 1) % num_workers;
+                        attempts += 1;
+                    }
+                    worker_idx = (worker_idx + 1) % num_workers;
+                }
+                else => {
+                    // Both channels closed, all workers exited
+                    break;
+                }
+            }
+        }
+
+        // Close all worker channels to signal completion
+        drop(worker_txs);
+    });
+
+    // Wait for distributor and all workers to finish
+    let _ = distributor_handle.await;
     for handle in handles {
         if let Err(e) = handle.await {
             eprintln!("Worker error: {}", e);
