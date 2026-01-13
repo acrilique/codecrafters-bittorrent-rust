@@ -9,7 +9,8 @@ use torrent::{
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::time::timeout;
 
 #[derive(Parser)]
 #[command(version, about, author)]
@@ -302,10 +303,41 @@ async fn handle_magnet_download_piece(
     // Send Interested and wait for Unchoke
     session.send_message(&PeerMessage::Interested).await?;
 
+    const UNCHOKE_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_UNCHOKE_ATTEMPTS: usize = 50;
+
+    let mut attempts = 0;
     loop {
-        let received = session.read_message().await?;
-        if let PeerMessage::Unchoke = received {
-            break;
+        let read_result = timeout(UNCHOKE_TIMEOUT, session.read_message()).await;
+
+        let received = match read_result {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(e)) => {
+                // Connection error or terminal message
+                return Err(e);
+            }
+            Err(_) => {
+                // Timeout elapsed
+                return Err(BitTorrentError::Timeout(
+                    "waiting for Unchoke message".to_string(),
+                ));
+            }
+        };
+
+        match received {
+            PeerMessage::Unchoke => break,
+            PeerMessage::Choke => {
+                return Err(BitTorrentError::PeerChoked);
+            }
+            _ => {
+                attempts += 1;
+                if attempts >= MAX_UNCHOKE_ATTEMPTS {
+                    return Err(BitTorrentError::Protocol(
+                        format!("exceeded {} attempts waiting for Unchoke", MAX_UNCHOKE_ATTEMPTS),
+                    ));
+                }
+                // Continue waiting for other message types (Bitfield, Have, etc.)
+            }
         }
     }
 

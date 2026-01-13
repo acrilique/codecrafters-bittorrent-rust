@@ -108,10 +108,6 @@ pub enum BitTorrentError {
     HexDecode(#[from] hex::FromHexError),
 }
 
-// Make BitTorrentError Send + Sync for use in async contexts
-unsafe impl Send for BitTorrentError {}
-unsafe impl Sync for BitTorrentError {}
-
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
 /// Number of concurrent requests to pipeline
@@ -1482,16 +1478,19 @@ impl SharedDownloadContext {
         });
 
         // Wait for distributor and all workers to finish
-        if let Err(e) = distributor_handle
+        let distributor_result = distributor_handle
             .await
-            .unwrap_or_else(|e| Err(e.to_string()))
-        {
-            eprintln!("Distributor error: {}", e);
-        }
+            .unwrap_or_else(|e| Err(e.to_string()));
+
         for handle in handles {
             if let Err(e) = handle.await {
                 eprintln!("Worker error: {}", e);
             }
+        }
+
+        // Propagate distributor error before attempting assembly
+        if let Err(e) = distributor_result {
+            return Err(BitTorrentError::Protocol(format!("Distributor error: {}", e)));
         }
 
         let completed = self.completed_pieces.lock().await;
