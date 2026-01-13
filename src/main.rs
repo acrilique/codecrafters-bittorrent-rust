@@ -3,8 +3,8 @@ mod torrent;
 
 use bencode::decode_bencode;
 use torrent::{
-    ParsedMagnet, ParsedTorrent, PeerSession, PeerWorkerContext, SharedDownloadContext,
-    TorrentInfo, get_peers_from_tracker, peer_worker,
+    ParsedMagnet, ParsedTorrent, PeerMessage, PeerSession, PeerWorkerContext,
+    SharedDownloadContext, TorrentInfo, get_peers_from_tracker, peer_worker,
 };
 
 use clap::{Parser, Subcommand};
@@ -94,6 +94,17 @@ enum Command {
     MagnetInfo {
         /// Magnet URI string
         uri: String,
+    },
+    /// Download a piece using a magnet link
+    #[command(name = "magnet_download_piece")]
+    MagnetDownloadPiece {
+        /// Output file path
+        #[arg(long = "output", short = 'o')]
+        output: Option<PathBuf>,
+        /// Magnet URI string
+        uri: String,
+        /// Piece index to be downloaded
+        piece_index: u32,
     },
 }
 
@@ -411,9 +422,7 @@ fn handle_magnet_parse(uri: String) -> Result<(), Box<dyn Error>> {
 
 /// Helper to establish a peer session from a magnet URI with extension support check.
 /// Returns the session, handshake response, and whether the peer supports extensions.
-async fn connect_magnet_peer(
-    uri: &str,
-) -> Result<(PeerSession, [u8; 68], bool), Box<dyn Error>> {
+async fn connect_magnet_peer(uri: &str) -> Result<(PeerSession, [u8; 68], bool), Box<dyn Error>> {
     let parsed_magnet = ParsedMagnet::parse(uri)?;
 
     // Convert hex info_hash to bytes
@@ -440,30 +449,18 @@ async fn connect_magnet_peer(
     Ok((session, response, supports_extensions))
 }
 
-async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
-    let (mut session, _response, supports_extensions) = connect_magnet_peer(&uri).await?;
-
-    if supports_extensions {
-        let ext_result = session
-            .extension_handshake()
-            .await
-            .map_err(|e| -> Box<dyn Error> { e })?;
-
-        println!("Peer ID: {}", hex::encode(session.peer_id()));
-        if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
-            println!("Peer Metadata Extension ID: {}", ut_metadata_id);
-        }
-        return Ok(());
-    }
-
-    println!("Peer ID: {}", hex::encode(session.peer_id()));
-
-    Ok(())
+/// Result of fetching metadata via the extension protocol
+struct MagnetMetadataResult {
+    session: PeerSession,
+    info: TorrentInfo,
+    parsed_magnet: ParsedMagnet,
 }
 
-async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
-    let parsed_magnet = ParsedMagnet::parse(&uri)?;
-    let (mut session, _response, supports_extensions) = connect_magnet_peer(&uri).await?;
+/// Fetches torrent metadata from a magnet URI using the extension protocol.
+/// Returns the session (ready for further use), parsed TorrentInfo, and the parsed magnet link.
+async fn fetch_magnet_metadata(uri: &str) -> Result<MagnetMetadataResult, Box<dyn Error>> {
+    let parsed_magnet = ParsedMagnet::parse(uri)?;
+    let (mut session, _response, supports_extensions) = connect_magnet_peer(uri).await?;
 
     if !supports_extensions {
         return Err("Peer does not support extensions".into());
@@ -501,20 +498,139 @@ async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    // Parse the metadata using TorrentInfo (reuses existing parsing logic)
+    // Parse the metadata using TorrentInfo
     let info_dict = decode_bencode(&mut metadata.as_slice())?;
     let info = TorrentInfo::try_from(&info_dict)?;
 
-    // Print output
-    if !parsed_magnet.trackers.is_empty() {
-        println!("Tracker URL: {}", parsed_magnet.trackers[0]);
+    Ok(MagnetMetadataResult {
+        session,
+        info,
+        parsed_magnet,
+    })
+}
+
+async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
+    let (mut session, _response, supports_extensions) = connect_magnet_peer(&uri).await?;
+
+    if supports_extensions {
+        let ext_result = session
+            .extension_handshake()
+            .await
+            .map_err(|e| -> Box<dyn Error> { e })?;
+
+        println!("Peer ID: {}", hex::encode(session.peer_id()));
+        if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
+            println!("Peer Metadata Extension ID: {}", ut_metadata_id);
+        }
+        return Ok(());
     }
-    println!("Length: {}", info.length);
-    println!("Info Hash: {}", parsed_magnet.info_hash);
-    println!("Piece Length: {}", info.piece_length);
+
+    println!("Peer ID: {}", hex::encode(session.peer_id()));
+
+    Ok(())
+}
+
+async fn handle_magnet_info(uri: String) -> Result<(), Box<dyn Error>> {
+    let result = fetch_magnet_metadata(&uri).await?;
+
+    // Print output
+    if !result.parsed_magnet.trackers.is_empty() {
+        println!("Tracker URL: {}", result.parsed_magnet.trackers[0]);
+    }
+    println!("Length: {}", result.info.length);
+    println!("Info Hash: {}", result.parsed_magnet.info_hash);
+    println!("Piece Length: {}", result.info.piece_length);
     println!("Piece Hashes:");
-    for piece_hash in &info.pieces {
+    for piece_hash in &result.info.pieces {
         println!("{}", hex::encode(piece_hash));
+    }
+
+    Ok(())
+}
+
+async fn handle_magnet_download_piece(
+    output: Option<PathBuf>,
+    uri: String,
+    piece_index: u32,
+) -> Result<(), Box<dyn Error>> {
+    let MagnetMetadataResult {
+        mut session,
+        info,
+        parsed_magnet: _,
+    } = fetch_magnet_metadata(&uri).await?;
+
+    // Validate piece index
+    let num_pieces = info.num_pieces();
+    if piece_index as usize >= num_pieces {
+        return Err(format!(
+            "Piece index {} out of bounds (total pieces: {})",
+            piece_index, num_pieces
+        )
+        .into());
+    }
+
+    // Calculate piece length for this specific piece
+    let piece_length = info.piece_length(piece_index);
+    let piece_length_u32: u32 = piece_length
+        .try_into()
+        .expect("piece_length exceeds u32::MAX");
+
+    // Now we need to set up the session for downloading pieces
+    // Note: Bitfield was already received and discarded during extension/metadata exchange
+    // Just send Interested and wait for Unchoke
+    session
+        .send_message(&PeerMessage::Interested)
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
+
+    // Wait for Unchoke message
+    loop {
+        let received = session
+            .read_message()
+            .await
+            .map_err(|e| -> Box<dyn Error> { e })?;
+        match received {
+            PeerMessage::Unchoke => break,
+            PeerMessage::Choke => continue,
+            PeerMessage::Have { .. } => continue,
+            PeerMessage::Bitfield { .. } => continue,
+            _ => continue,
+        }
+    }
+
+    // Download the piece
+    let piece_data = session
+        .download_piece(piece_index, piece_length_u32)
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
+
+    // Verify piece hash
+    let computed_hash = Sha1::digest(&piece_data);
+    let expected_hash = &info.pieces[piece_index as usize];
+    if computed_hash.as_slice() != expected_hash {
+        return Err(format!(
+            "Piece {} hash mismatch: expected {}, got {}",
+            piece_index,
+            hex::encode(expected_hash),
+            hex::encode(computed_hash)
+        )
+        .into());
+    }
+
+    // Write to file or print result
+    if let Some(output_path) = output {
+        tokio::fs::write(&output_path, &piece_data).await?;
+        println!(
+            "Piece {} downloaded to {}.",
+            piece_index,
+            output_path.display()
+        );
+    } else {
+        println!(
+            "Downloaded piece {} ({} bytes)",
+            piece_index,
+            piece_data.len()
+        );
     }
 
     Ok(())
@@ -537,6 +653,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::MagnetParse { uri } => handle_magnet_parse(uri)?,
         Command::MagnetHandshake { uri } => handle_magnet_handshake(uri).await?,
         Command::MagnetInfo { uri } => handle_magnet_info(uri).await?,
+        Command::MagnetDownloadPiece {
+            output,
+            uri,
+            piece_index,
+        } => handle_magnet_download_piece(output, uri, piece_index).await?,
     }
     Ok(())
 }
