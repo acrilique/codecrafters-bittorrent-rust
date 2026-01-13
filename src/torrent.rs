@@ -10,20 +10,25 @@ use std::{
     fs,
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
     sync::{Mutex, mpsc},
+    time::timeout,
 };
 
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
 /// Number of concurrent requests to pipeline
 pub const PIPELINE_SIZE: usize = 5;
+/// Maximum peer message length to prevent malicious allocations (1 MiB)
+const MAX_MSG_LEN: usize = 1 << 20;
 
 pub struct ParsedTorrent {
     pub tracker_url: String,
+    pub tracker_urls: Vec<String>,
     pub info: TorrentInfo,
     pub info_dict: BencodeValue,
 }
@@ -53,9 +58,33 @@ impl TryFrom<&BencodeValue> for TorrentInfo {
 
     fn try_from(value: &BencodeValue) -> Result<Self, Self::Error> {
         if let BencodeValue::Dictionary(dict) = value {
+            // Try single-file mode first (has "length" key)
+            // If not present, try multi-file mode (has "files" key)
             let length = match dict.get(b"length".as_slice()) {
                 Some(BencodeValue::Integer(i)) => *i,
-                _ => return Err(BitTorrentError::MalformedTorrent),
+                _ => {
+                    // Multi-file mode: sum up all file lengths
+                    match dict.get(b"files".as_slice()) {
+                        Some(BencodeValue::List(files)) => {
+                            let mut total_length: i64 = 0;
+                            for file in files {
+                                if let BencodeValue::Dictionary(file_dict) = file {
+                                    if let Some(BencodeValue::Integer(file_len)) =
+                                        file_dict.get(b"length".as_slice())
+                                    {
+                                        total_length += file_len;
+                                    } else {
+                                        return Err(BitTorrentError::MalformedTorrent);
+                                    }
+                                } else {
+                                    return Err(BitTorrentError::MalformedTorrent);
+                                }
+                            }
+                            total_length
+                        }
+                        _ => return Err(BitTorrentError::MalformedTorrent),
+                    }
+                }
             };
             let name = match dict.get(b"name".as_slice()) {
                 Some(BencodeValue::ByteString(bytes)) => String::from_utf8_lossy(bytes).to_string(),
@@ -283,6 +312,137 @@ impl PeerMessage {
     }
 }
 
+async fn get_udp_peers(
+    tracker_url: &str,
+    info_hash: &[u8; 20],
+    peer_id: &[u8; 20],
+    left: u64,
+) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    // 1. Parse UDP URL
+    let url_part = tracker_url
+        .strip_prefix("udp://")
+        .ok_or("Invalid UDP URL")?;
+    // Remove any path part (e.g. /announce)
+    let host_port = url_part.split('/').next().unwrap_or(url_part);
+
+    // 2. Bind UDP socket
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+    socket
+        .connect(host_port)
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+
+    // 3. Connect Request
+    let protocol_id: u64 = 0x41727101980;
+    let action_connect: u32 = 0;
+    let transaction_id: u32 = rand::rng().random();
+
+    let mut connect_req = Vec::with_capacity(16);
+    connect_req.extend_from_slice(&protocol_id.to_be_bytes());
+    connect_req.extend_from_slice(&action_connect.to_be_bytes());
+    connect_req.extend_from_slice(&transaction_id.to_be_bytes());
+
+    socket
+        .send(&connect_req)
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+
+    // Wait for response with timeout
+    let mut buf = vec![0u8; 1024];
+    let (len, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .map_err(|_| "UDP connect timeout")?
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+
+    let resp = &buf[..len];
+    if resp.len() < 16 {
+        return Err("Invalid connect response length".into());
+    }
+
+    let action = u32::from_be_bytes(resp[0..4].try_into().unwrap());
+    let res_transaction_id = u32::from_be_bytes(resp[4..8].try_into().unwrap());
+
+    if res_transaction_id != transaction_id {
+        return Err("Transaction ID mismatch".into());
+    }
+    if action != 0 {
+        return Err(format!("Connect failed with action {}", action).into());
+    }
+
+    let connection_id = u64::from_be_bytes(resp[8..16].try_into().unwrap());
+
+    // 4. Announce Request
+    let action_announce: u32 = 1;
+    let transaction_id_announce: u32 = rand::rng().random();
+    // Default values
+    let downloaded: u64 = 0;
+    let uploaded: u64 = 0;
+    let event: u32 = 0; // none
+    let ip_address: u32 = 0;
+    let key: u32 = rand::rng().random();
+    let num_want: i32 = -1;
+    let port: u16 = 6881;
+
+    let mut announce_req = Vec::with_capacity(98);
+    announce_req.extend_from_slice(&connection_id.to_be_bytes());
+    announce_req.extend_from_slice(&action_announce.to_be_bytes());
+    announce_req.extend_from_slice(&transaction_id_announce.to_be_bytes());
+    announce_req.extend_from_slice(info_hash);
+    announce_req.extend_from_slice(peer_id);
+    announce_req.extend_from_slice(&downloaded.to_be_bytes());
+    announce_req.extend_from_slice(&left.to_be_bytes());
+    announce_req.extend_from_slice(&uploaded.to_be_bytes());
+    announce_req.extend_from_slice(&event.to_be_bytes());
+    announce_req.extend_from_slice(&ip_address.to_be_bytes());
+    announce_req.extend_from_slice(&key.to_be_bytes());
+    announce_req.extend_from_slice(&num_want.to_be_bytes());
+    announce_req.extend_from_slice(&port.to_be_bytes());
+
+    socket
+        .send(&announce_req)
+        .await
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+
+    // Wait for response
+    let (len, _) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .map_err(|_| "UDP announce timeout")?
+        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
+
+    let resp = &buf[..len];
+    if resp.len() < 20 {
+        return Err("Invalid announce response length".into());
+    }
+
+    let action = u32::from_be_bytes(resp[0..4].try_into().unwrap());
+    let res_transaction_id = u32::from_be_bytes(resp[4..8].try_into().unwrap());
+
+    if res_transaction_id != transaction_id_announce {
+        return Err("Transaction ID mismatch".into());
+    }
+    if action != 1 {
+        return Err(format!("Announce failed with action {}", action).into());
+    }
+
+    // Parse peers
+    // Offset 20 starts peers list (IP 4 bytes, Port 2 bytes)
+    let peers_data = &resp[20..];
+    let mut peers = Vec::new();
+
+    for chunk in peers_data.chunks(6) {
+        if chunk.len() < 6 {
+            break;
+        }
+        let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        peers.push(format!("{}:{}", ip, port));
+    }
+
+    Ok(peers)
+}
+
 pub fn parse_torrent_file(path: PathBuf) -> Result<ParsedTorrent, BitTorrentError> {
     let encoded = fs::read(path)?;
     let decoded = decode_bencode(&mut encoded.as_slice())?;
@@ -293,6 +453,24 @@ pub fn parse_torrent_file(path: PathBuf) -> Result<ParsedTorrent, BitTorrentErro
             _ => return Err(BitTorrentError::MalformedTorrent),
         };
 
+        // Parse announce-list if present (list of lists of tracker URLs)
+        let mut tracker_urls = Vec::new();
+        if let Some(BencodeValue::List(tiers)) = dict.get(b"announce-list".as_slice()) {
+            for tier in tiers {
+                if let BencodeValue::List(urls) = tier {
+                    for url in urls {
+                        if let BencodeValue::ByteString(bytes) = url {
+                            tracker_urls.push(String::from_utf8_lossy(bytes).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // If no announce-list, use the main announce URL
+        if tracker_urls.is_empty() {
+            tracker_urls.push(tracker_url.clone());
+        }
+
         let info_value = dict
             .get("info".as_bytes())
             .ok_or(BitTorrentError::MalformedTorrent)?;
@@ -301,6 +479,7 @@ pub fn parse_torrent_file(path: PathBuf) -> Result<ParsedTorrent, BitTorrentErro
 
         return Ok(ParsedTorrent {
             tracker_url,
+            tracker_urls,
             info: info_struct,
             info_dict: info_value.clone(),
         });
@@ -320,33 +499,78 @@ pub async fn get_peers(parsed: &ParsedTorrent) -> Result<Vec<String>, Box<dyn Er
         parsed.info.length
     );
 
-    let url = format!("{}{}", parsed.tracker_url, url_params);
+    // Filter for HTTP/HTTPS trackers
+    let http_trackers: Vec<&String> = parsed
+        .tracker_urls
+        .iter()
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .collect();
 
-    let response = client.get(url).send().await?;
-    let response_bytes = response.bytes().await?;
+    // Try each HTTP tracker until one succeeds
+    let mut last_error: Option<Box<dyn Error>> = None;
+    for tracker_url in http_trackers {
+        let url = format!("{}{}", tracker_url, url_params);
 
-    let mut slice: &[u8] = &response_bytes;
-    let decoded = decode_bencode(&mut slice)
-        .map_err(|e| format!("Failed to decode tracker response: {}", e))?;
-
-    // Extract the peers
-    if let BencodeValue::Dictionary(dict) = decoded
-        && let Some(BencodeValue::ByteString(peers)) = dict.get(b"peers".as_slice())
-    {
-        let mut peer_list = Vec::new();
-
-        for chunk in peers.chunks(6) {
-            if chunk.len() < 6 {
-                continue;
-            }
-
-            let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
-            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-            peer_list.push(format!("{}:{}", ip, port));
+        match client.get(&url).send().await {
+            Ok(response) => match response.bytes().await {
+                Ok(response_bytes) => {
+                    let mut slice: &[u8] = &response_bytes;
+                    if let Ok(decoded) = decode_bencode(&mut slice)
+                        && let BencodeValue::Dictionary(dict) = decoded
+                        && let Some(BencodeValue::ByteString(peers)) = dict.get(b"peers".as_slice())
+                    {
+                        let mut peer_list = Vec::new();
+                        for chunk in peers.chunks(6) {
+                            if chunk.len() < 6 {
+                                continue;
+                            }
+                            let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
+                            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+                            peer_list.push(format!("{}:{}", ip, port));
+                        }
+                        return Ok(peer_list);
+                    }
+                }
+                Err(e) => last_error = Some(Box::new(e)),
+            },
+            Err(e) => last_error = Some(Box::new(e)),
         }
-        return Ok(peer_list);
     }
-    Err("Tracker response did not contain valid peers".into())
+
+    // Try UDP trackers if HTTP failed or weren't available
+    let udp_trackers: Vec<&String> = parsed
+        .tracker_urls
+        .iter()
+        .filter(|url| url.starts_with("udp://"))
+        .collect();
+
+    for tracker_url in udp_trackers {
+        let info_hash_array: [u8; 20] = parsed
+            .info_hash()
+            .try_into()
+            .expect("Hash must be 20 bytes");
+
+        // Use the same fixed Peer ID "00112233445566778899"
+        let peer_id_bytes = b"00112233445566778899";
+
+        match get_udp_peers(
+            tracker_url,
+            &info_hash_array,
+            peer_id_bytes,
+            parsed.info.length as u64,
+        )
+        .await
+        {
+            Ok(peers) => return Ok(peers),
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    // If no trackers worked, return an error
+    if let Some(e) = last_error {
+        return Err(e);
+    }
+    Err("No trackers available (HTTP or UDP)".into())
 }
 
 pub async fn handshake(
@@ -413,6 +637,13 @@ pub async fn download_piece(
         // Handle keep-alive messages (length 0)
         if msg_len == 0 {
             continue;
+        }
+
+        // Validate message length to prevent malicious allocations
+        if msg_len > MAX_MSG_LEN {
+            return Err(
+                format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
+            );
         }
 
         let mut buf = vec![0u8; msg_len];
@@ -482,6 +713,13 @@ async fn read_peer_message(
         // Skip keep-alive messages (length 0)
         if msg_len == 0 {
             continue;
+        }
+
+        // Validate message length to prevent malicious allocations
+        if msg_len > MAX_MSG_LEN {
+            return Err(
+                format!("Message length {} exceeds maximum {}", msg_len, MAX_MSG_LEN).into(),
+            );
         }
 
         let mut buf = vec![0u8; msg_len];

@@ -1,5 +1,6 @@
 mod bencode;
 mod torrent;
+mod magnet;
 
 use bencode::decode_bencode;
 use torrent::{
@@ -264,8 +265,11 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
         let mut worker_idx = 0;
         let num_workers = worker_txs.len();
         if num_workers == 0 {
-            return;
+            return Err("No workers available to distribute pieces".to_string());
         }
+
+        // Track pieces that failed to be assigned
+        let mut failed_pieces: Vec<u32> = Vec::new();
 
         // Send initial pieces
         for piece_index in 0..num_pieces as u32 {
@@ -277,6 +281,14 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
                 }
                 worker_idx = (worker_idx + 1) % num_workers;
                 attempts += 1;
+            }
+            if attempts >= num_workers {
+                // All workers are dead, piece cannot be assigned
+                eprintln!(
+                    "Warning: Piece {} could not be assigned - all workers unavailable",
+                    piece_index
+                );
+                failed_pieces.push(piece_index);
             }
             worker_idx = (worker_idx + 1) % num_workers;
         }
@@ -302,6 +314,14 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
                         worker_idx = (worker_idx + 1) % num_workers;
                         attempts += 1;
                     }
+                    if attempts >= num_workers {
+                        // All workers are dead, retry cannot be assigned
+                        eprintln!(
+                            "Warning: Retry for piece {} failed - all workers unavailable",
+                            piece_index
+                        );
+                        failed_pieces.push(piece_index);
+                    }
                     worker_idx = (worker_idx + 1) % num_workers;
                 }
                 else => {
@@ -313,10 +333,25 @@ async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), B
 
         // Close all worker channels to signal completion
         drop(worker_txs);
+
+        // Return error if pieces were dropped
+        if !failed_pieces.is_empty() {
+            return Err(format!(
+                "Failed to assign {} piece(s): {:?}",
+                failed_pieces.len(),
+                failed_pieces
+            ));
+        }
+
+        Ok(())
     });
 
     // Wait for distributor and all workers to finish
-    let _ = distributor_handle.await;
+    match distributor_handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("Distributor error: {}", e),
+        Err(e) => eprintln!("Distributor task panicked: {}", e),
+    }
     for handle in handles {
         if let Err(e) = handle.await {
             eprintln!("Worker error: {}", e);
