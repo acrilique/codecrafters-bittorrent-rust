@@ -2,12 +2,15 @@ mod bencode;
 mod magnet;
 mod torrent;
 
-use bencode::decode_bencode;
+use bencode::{decode_bencode, encode_bencode, BencodeValue};
 use magnet::parse_magnet_uri;
 use torrent::{
     calculate_piece_length, download_piece, get_peers, get_peers_from_tracker, handshake,
     parse_torrent_file, peer_worker, setup_peer_session,
 };
+
+use std::collections::BTreeMap;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use clap::{Parser, Subcommand};
 use sha1::{Digest, Sha1};
@@ -434,9 +437,48 @@ async fn handle_magnet_handshake(uri: String) -> Result<(), Box<dyn Error>> {
     }
 
     // Perform handshake with first peer
-    let (_stream, response) = handshake(&peers[0], &info_hash_array)
+    let (mut stream, response) = handshake(&peers[0], &info_hash_array)
         .await
         .map_err(|e| -> Box<dyn Error> { e })?;
+
+    // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
+    let reserved_bytes = &response[20..28];
+    let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
+
+    if supports_extensions {
+        // Build extension handshake payload: {"m": {"ut_metadata": 1}}
+        let mut m_dict = BTreeMap::new();
+        m_dict.insert(b"ut_metadata".to_vec(), BencodeValue::Integer(1));
+
+        let mut ext_handshake = BTreeMap::new();
+        ext_handshake.insert(b"m".to_vec(), BencodeValue::Dictionary(m_dict));
+
+        let payload = encode_bencode(&BencodeValue::Dictionary(ext_handshake));
+
+        // Extension message: length (4 bytes) + msg_id (20) + ext_msg_id (0 for handshake) + payload
+        let msg_len = (2 + payload.len()) as u32;
+        let mut ext_msg = msg_len.to_be_bytes().to_vec();
+        ext_msg.push(20); // Extension message ID
+        ext_msg.push(0);  // Extension handshake ID
+        ext_msg.extend(&payload);
+
+        stream.write_all(&ext_msg).await?;
+
+        // Read extension handshake response
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let msg_len = u32::from_be_bytes(len_buf) as usize;
+
+        let mut msg_buf = vec![0u8; msg_len];
+        stream.read_exact(&mut msg_buf).await?;
+
+        // Verify it's an extension message (ID 20) with handshake (ext ID 0)
+        if msg_buf.len() >= 2 && msg_buf[0] == 20 && msg_buf[1] == 0 {
+            // Parse the bencoded dictionary
+            let mut payload_slice: &[u8] = &msg_buf[2..];
+            let _ext_dict = decode_bencode(&mut payload_slice)?;
+        }
+    }
 
     let peer_id = &response[48..68];
     println!("Peer ID: {}", hex::encode(peer_id));
