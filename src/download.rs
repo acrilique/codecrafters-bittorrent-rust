@@ -155,7 +155,9 @@ impl SharedDownloadContext {
                     match recv_result {
                         Some((worker_id, bitfield)) => {
                             // Update availability counts
-                            for (piece_idx, availability) in piece_availability.iter_mut().enumerate().take(num_pieces) {
+                            for (piece_idx, availability) in
+                                piece_availability.iter_mut().enumerate().take(num_pieces)
+                            {
                                 if bitfield.has_piece(piece_idx as u32) {
                                     *availability += 1;
                                 }
@@ -201,13 +203,12 @@ impl SharedDownloadContext {
                         }
 
                         // Find a worker that has this piece
-                        if let Some(assigned) = Self::try_assign_piece_to_capable_worker(
+                        if Self::try_assign_piece_to_capable_worker(
                             piece_index,
                             &worker_txs,
                             &worker_bitfields,
                         )
                         .await
-                            && assigned
                         {
                             in_flight.insert(piece_index);
                             assigned_indices.push(pending_idx);
@@ -352,21 +353,20 @@ impl SharedDownloadContext {
     }
 
     /// Try to assign a piece to a worker that has it.
-    /// Returns Some(true) if assigned, Some(false) if no capable worker could accept it,
-    /// None if no workers have this piece at all.
+    /// Returns true if assigned, false if no capable worker could accept it.
     async fn try_assign_piece_to_capable_worker(
         piece_index: u32,
         worker_txs: &[mpsc::Sender<u32>],
         worker_bitfields: &HashMap<usize, Bitfield>,
-    ) -> Option<bool> {
+    ) -> bool {
         // If we have no bitfield info yet, fall back to trying all workers
         if worker_bitfields.is_empty() {
             for tx in worker_txs {
                 if tx.try_send(piece_index).is_ok() {
-                    return Some(true);
+                    return true;
                 }
             }
-            return Some(false);
+            return false;
         }
 
         // Find workers that have this piece
@@ -381,20 +381,20 @@ impl SharedDownloadContext {
             // (they might be seeds or have received the piece via Have messages)
             for tx in worker_txs {
                 if tx.try_send(piece_index).is_ok() {
-                    return Some(true);
+                    return true;
                 }
             }
-            return Some(false);
+            return false;
         }
 
         // Try to assign to a capable worker
         for worker_id in capable_workers {
             if worker_id < worker_txs.len() && worker_txs[worker_id].try_send(piece_index).is_ok() {
-                return Some(true);
+                return true;
             }
         }
 
-        Some(false)
+        false
     }
 
     /// Spawns peer workers and returns their channel senders and join handles.
