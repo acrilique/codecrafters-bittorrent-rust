@@ -31,7 +31,6 @@ pub struct SharedDownloadContext {
 
 impl SharedDownloadContext {
     /// Creates a context from a torrent file path.
-    #[allow(dead_code)]
     pub fn from_torrent(torrent: PathBuf) -> Result<Self, BitTorrentError> {
         Self::from_parsed_torrent(&ParsedTorrent::from_file(torrent)?)
     }

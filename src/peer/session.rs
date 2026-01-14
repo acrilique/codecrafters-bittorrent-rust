@@ -250,7 +250,6 @@ impl PeerSession {
     }
 
     /// Returns a mutable reference to the underlying stream.
-    #[allow(dead_code)]
     pub fn stream_mut(&mut self) -> &mut TcpStream {
         &mut self.stream
     }
