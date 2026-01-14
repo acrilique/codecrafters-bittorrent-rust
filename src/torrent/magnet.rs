@@ -101,7 +101,7 @@ impl ParsedMagnet {
         }
 
         let mut last_error = None;
-        
+
         // Try multiple peers until we find one that works and supports extensions
         for peer in &peers {
             // For magnet links, we don't know num_pieces until metadata is fetched
@@ -110,7 +110,7 @@ impl ParsedMagnet {
                     // Check if peer supports extensions (reserved byte 5 has bit 0x10 set)
                     let reserved_bytes = &response[20..28];
                     let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
-                    
+
                     if supports_extensions {
                         return Ok((session, response, true));
                     } else {

@@ -141,6 +141,32 @@ impl TorrentInfo {
     }
 }
 
+/// Verifies that a downloaded piece matches its expected SHA1 hash.
+///
+/// # Arguments
+/// * `piece_data` - The raw bytes of the downloaded piece
+/// * `expected_hash` - The expected 20-byte SHA1 hash
+/// * `piece_index` - The piece index (used for error messages)
+///
+/// # Returns
+/// `Ok(())` if the hash matches, `Err(BitTorrentError::HashMismatch)` otherwise.
+pub fn verify_piece_hash(
+    piece_data: &[u8],
+    expected_hash: &[u8; 20],
+    piece_index: u32,
+) -> Result<(), BitTorrentError> {
+    let computed_hash = Sha1::digest(piece_data);
+    if computed_hash.as_slice() == expected_hash {
+        Ok(())
+    } else {
+        Err(BitTorrentError::HashMismatch {
+            index: piece_index,
+            expected: hex::encode(expected_hash),
+            got: hex::encode(computed_hash),
+        })
+    }
+}
+
 /// Calculate the length of a specific piece.
 ///
 /// The last piece may be shorter than the nominal piece length if

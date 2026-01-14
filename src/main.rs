@@ -9,14 +9,14 @@ mod types;
 use bencode::decode_bencode;
 use download::SharedDownloadContext;
 use error::BitTorrentError;
-use peer::{PeerMessage, PeerSession};
-use torrent::{MagnetMetadataResult, ParsedMagnet, ParsedTorrent, TorrentSource};
+use peer::PeerSession;
+use torrent::{
+    MagnetMetadataResult, ParsedMagnet, ParsedTorrent, TorrentSource, verify_piece_hash,
+};
 use types::PeerAddr;
 
 use clap::{Parser, Subcommand};
-use sha1::{Digest, Sha1};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::time::timeout;
 
 #[derive(Parser)]
 #[command(version, about, author)]
@@ -192,15 +192,11 @@ async fn handle_download_piece(
     let piece_data = session.download_piece(piece_index, piece_length).await?;
 
     // Verify piece hash
-    let computed_hash = Sha1::digest(&piece_data);
-    let expected_hash = &parsed.info.pieces[piece_index as usize];
-    if computed_hash.as_slice() != expected_hash {
-        return Err(BitTorrentError::HashMismatch {
-            index: piece_index,
-            expected: hex::encode(expected_hash),
-            got: hex::encode(computed_hash),
-        });
-    }
+    verify_piece_hash(
+        &piece_data,
+        &parsed.info.pieces[piece_index as usize],
+        piece_index,
+    )?;
 
     if let Some(output_path) = output {
         tokio::fs::write(output_path, &piece_data).await?;
@@ -308,59 +304,16 @@ async fn handle_magnet_download_piece(
         .expect("piece_length exceeds u32::MAX");
 
     // Send Interested and wait for Unchoke
-    session.send_message(&PeerMessage::Interested).await?;
-
     const UNCHOKE_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_UNCHOKE_ATTEMPTS: usize = 50;
-
-    let mut attempts = 0;
-    loop {
-        let read_result = timeout(UNCHOKE_TIMEOUT, session.read_message()).await;
-
-        let received = match read_result {
-            Ok(Ok(msg)) => msg,
-            Ok(Err(e)) => {
-                // Connection error or terminal message
-                return Err(e);
-            }
-            Err(_) => {
-                // Timeout elapsed
-                return Err(BitTorrentError::Timeout(
-                    "waiting for Unchoke message".to_string(),
-                ));
-            }
-        };
-
-        match received {
-            PeerMessage::Unchoke => break,
-            PeerMessage::Choke => {
-                return Err(BitTorrentError::PeerChoked);
-            }
-            _ => {
-                attempts += 1;
-                if attempts >= MAX_UNCHOKE_ATTEMPTS {
-                    return Err(BitTorrentError::Protocol(format!(
-                        "exceeded {} attempts waiting for Unchoke",
-                        MAX_UNCHOKE_ATTEMPTS
-                    )));
-                }
-                // Continue waiting for other message types (Bitfield, Have, etc.)
-            }
-        }
-    }
+    session
+        .send_interested_and_wait_for_unchoke(UNCHOKE_TIMEOUT, MAX_UNCHOKE_ATTEMPTS)
+        .await?;
 
     let piece_data = session.download_piece(piece_index, piece_length).await?;
 
     // Verify piece hash
-    let computed_hash = Sha1::digest(&piece_data);
-    let expected_hash = &info.pieces[piece_index as usize];
-    if computed_hash.as_slice() != expected_hash {
-        return Err(BitTorrentError::HashMismatch {
-            index: piece_index,
-            expected: hex::encode(expected_hash),
-            got: hex::encode(computed_hash),
-        });
-    }
+    verify_piece_hash(&piece_data, &info.pieces[piece_index as usize], piece_index)?;
 
     if let Some(output_path) = output {
         tokio::fs::write(&output_path, &piece_data).await?;

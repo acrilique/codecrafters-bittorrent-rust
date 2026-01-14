@@ -10,6 +10,6 @@ mod file;
 mod magnet;
 mod source;
 
-pub use file::{ParsedTorrent, TorrentInfo, calculate_piece_length};
+pub use file::{ParsedTorrent, TorrentInfo, calculate_piece_length, verify_piece_hash};
 pub use magnet::{MagnetMetadataResult, ParsedMagnet};
 pub use source::TorrentSource;

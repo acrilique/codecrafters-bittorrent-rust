@@ -189,8 +189,14 @@ impl PeerSession {
                 match received {
                     PeerMessage::Bitfield { .. } => break Ok::<_, BitTorrentError>(()),
                     PeerMessage::Have { .. } => continue,
-                    PeerMessage::Choke => continue,
-                    PeerMessage::Unchoke => continue,
+                    PeerMessage::Choke => {
+                        session.state.on_peer_choke();
+                        continue;
+                    }
+                    PeerMessage::Unchoke => {
+                        session.state.on_peer_unchoke();
+                        continue;
+                    }
                     _ => continue,
                 }
             }
@@ -269,6 +275,55 @@ impl PeerSession {
         self.send_message(&PeerMessage::Interested).await?;
         self.state.am_interested = true;
         Ok(())
+    }
+
+    /// Sends Interested and waits for the peer to Unchoke us.
+    ///
+    /// This is a common pattern needed before downloading pieces. It handles
+    /// various messages that may arrive before the Unchoke (Bitfield, Have, etc.).
+    ///
+    /// # Arguments
+    /// * `timeout_duration` - How long to wait for Unchoke before timing out
+    /// * `max_attempts` - Maximum number of non-Unchoke messages to tolerate
+    ///
+    /// # Returns
+    /// `Ok(())` once unchoked, or an error if choked, timed out, or max attempts exceeded.
+    pub async fn send_interested_and_wait_for_unchoke(
+        &mut self,
+        timeout_duration: Duration,
+        max_attempts: usize,
+    ) -> Result<(), BitTorrentError> {
+        self.send_interested().await?;
+
+        let mut attempts = 0;
+        loop {
+            let read_result = timeout(timeout_duration, self.read_message_and_update_state()).await;
+
+            let received = match read_result {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(BitTorrentError::Timeout(
+                        "waiting for Unchoke message".to_string(),
+                    ));
+                }
+            };
+
+            match received {
+                PeerMessage::Unchoke => return Ok(()),
+                PeerMessage::Choke => return Err(BitTorrentError::PeerChoked),
+                _ => {
+                    attempts += 1;
+                    if attempts >= max_attempts {
+                        return Err(BitTorrentError::Protocol(format!(
+                            "exceeded {} attempts waiting for Unchoke",
+                            max_attempts
+                        )));
+                    }
+                    // Continue waiting for other message types (Bitfield, Have, etc.)
+                }
+            }
+        }
     }
 
     /// Sends a NotInterested message and updates our state.
@@ -424,7 +479,11 @@ impl PeerSession {
                                     self.state.on_peer_unchoke();
                                     return Ok::<_, BitTorrentError>(());
                                 }
-                                PeerMessage::Piece { index, begin, block } => {
+                                PeerMessage::Piece {
+                                    index,
+                                    begin,
+                                    block,
+                                } => {
                                     // Still receiving pieces, process them
                                     if index == piece_index && outstanding.remove(&begin) {
                                         received_blocks.insert(begin, block);
@@ -434,8 +493,10 @@ impl PeerSession {
                             }
                         }
                     };
-                    if timeout(Duration::from_secs(10), unchoke_wait).await.is_err() {
-                        return Err(BitTorrentError::PeerChoked);
+                    match timeout(Duration::from_secs(10), unchoke_wait).await {
+                        Ok(Ok(())) => {}                                   // Successfully received unchoke
+                        Ok(Err(e)) => return Err(e),                       // Inner error (IO, etc.)
+                        Err(_) => return Err(BitTorrentError::PeerChoked), // Timeout
                     }
                     // Re-send any outstanding requests after unchoke
                     for &offset in &outstanding {
@@ -444,7 +505,8 @@ impl PeerSession {
                             index: piece_index,
                             begin: offset,
                             length,
-                        }).await?;
+                        })
+                        .await?;
                     }
                 }
                 _ => continue,
