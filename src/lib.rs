@@ -29,10 +29,12 @@ pub mod bencode;
 pub mod download;
 pub mod error;
 pub mod peer;
+pub mod piece;
 pub mod torrent;
 pub mod tracker;
 pub mod types;
 
 // Re-export commonly used items at the crate root
 pub use error::BitTorrentError;
+pub use piece::{calculate_piece_length, verify_piece_hash};
 pub use types::{Bitfield, InfoHash, PeerAddr, PeerId};

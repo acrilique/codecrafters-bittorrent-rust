@@ -9,5 +9,4 @@ mod message;
 mod session;
 mod state;
 
-pub use message::PeerMessage;
 pub use session::PeerSession;

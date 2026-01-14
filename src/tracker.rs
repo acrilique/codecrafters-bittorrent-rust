@@ -2,15 +2,16 @@
 //!
 //! This module handles communication with BitTorrent trackers to discover peers.
 
-use std::time::Duration;
-
 use rand::Rng;
 use reqwest::Client;
+use std::time::Duration;
 use tokio::{net::UdpSocket, time::timeout};
 
-use crate::bencode::{BencodeValue, decode_bencode};
-use crate::error::BitTorrentError;
-use crate::types::{InfoHash, PeerAddr, PeerId};
+use crate::{
+    BitTorrentError,
+    bencode::{BencodeValue, decode_bencode},
+    types::{InfoHash, PeerAddr, PeerId},
+};
 
 /// Get peers from trackers using raw parameters (reusable for both torrent files and magnet links).
 pub async fn get_peers_from_tracker(
@@ -98,7 +99,8 @@ pub async fn get_peers_from_tracker(
                                 return Ok(peer_list);
                             } else {
                                 last_error = Some(BitTorrentError::Tracker(
-                                    "Tracker response missing 'peers' and 'peers6' fields".to_string(),
+                                    "Tracker response missing 'peers' and 'peers6' fields"
+                                        .to_string(),
                                 ));
                             }
                         }

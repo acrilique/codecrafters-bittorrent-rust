@@ -1,22 +1,15 @@
-mod bencode;
-mod download;
-mod error;
-mod peer;
-mod torrent;
-mod tracker;
-mod types;
-
-use bencode::decode_bencode;
-use download::SharedDownloadContext;
-use error::BitTorrentError;
-use peer::PeerSession;
-use torrent::{
-    MagnetMetadataResult, ParsedMagnet, ParsedTorrent, TorrentSource, verify_piece_hash,
-};
-use types::PeerAddr;
-
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use codecrafters_bittorrent::{
+    BitTorrentError,
+    bencode::decode_bencode,
+    download::StreamingDownloadContext,
+    peer::PeerSession,
+    piece::verify_piece_hash,
+    torrent::{MagnetMetadataResult, ParsedMagnet, ParsedTorrent, TorrentSource},
+    types::PeerAddr,
+};
 
 #[derive(Parser)]
 #[command(version, about, author)]
@@ -215,13 +208,12 @@ async fn handle_download_piece(
 async fn handle_download(output: Option<PathBuf>, path: PathBuf) -> Result<(), BitTorrentError> {
     let path_display = path.display().to_string();
     let parsed = ParsedTorrent::from_file(path)?;
-    let shared = Arc::new(SharedDownloadContext::from_parsed_torrent(&parsed)?);
     let peers = parsed.get_peers().await?;
 
-    let full_data = shared.download_all(peers).await?;
+    // Use streaming download to avoid memory issues with large files
+    let shared = Arc::new(StreamingDownloadContext::from_parsed_torrent(&parsed, output).await?);
 
-    let output_path = output.unwrap_or_else(|| PathBuf::from(&parsed.info.name));
-    tokio::fs::write(&output_path, &full_data).await?;
+    let output_path = shared.download_to_file(peers).await?;
     println!("Downloaded {} to {}.", path_display, output_path.display());
 
     Ok(())
@@ -339,17 +331,16 @@ async fn handle_magnet_download(
         parsed_magnet,
     } = ParsedMagnet::parse(&uri)?.fetch_metadata().await?;
 
-    let shared = Arc::new(SharedDownloadContext::from_info(
-        &info,
-        *parsed_magnet.info_hash_ref(),
-    ));
     let peers = parsed_magnet.get_peers().await?;
+    let info_name = info.name.clone();
 
-    let full_data = shared.download_all(peers).await?;
+    // Use streaming download to avoid memory issues with large files
+    let shared = Arc::new(
+        StreamingDownloadContext::from_info(info, *parsed_magnet.info_hash_ref(), output).await?,
+    );
 
-    let output_path = output.unwrap_or_else(|| PathBuf::from(&info.name));
-    tokio::fs::write(&output_path, &full_data).await?;
-    println!("Downloaded {} to {}.", info.name, output_path.display());
+    let output_path = shared.download_to_file(peers).await?;
+    println!("Downloaded {} to {}.", info_name, output_path.display());
 
     Ok(())
 }

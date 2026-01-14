@@ -1,7 +1,6 @@
-use crate::error::BitTorrentError;
+use std::{collections::BTreeMap, fmt};
 
-use std::collections::BTreeMap;
-use std::fmt;
+use crate::BitTorrentError;
 
 #[derive(Debug, Clone)]
 pub enum BencodeValue {

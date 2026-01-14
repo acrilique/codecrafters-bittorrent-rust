@@ -4,14 +4,15 @@ use async_trait::async_trait;
 use iref::Uri;
 use sha1::{Digest, Sha1};
 
-use crate::bencode::decode_bencode;
-use crate::error::BitTorrentError;
-use crate::peer::PeerSession;
-use crate::tracker::get_peers_from_tracker;
-use crate::types::{InfoHash, PeerAddr};
+use crate::{
+    BitTorrentError,
+    bencode::decode_bencode,
+    peer::PeerSession,
+    tracker::get_peers_from_tracker,
+    types::{InfoHash, PeerAddr},
+};
 
-use super::file::TorrentInfo;
-use super::source::TorrentSource;
+use super::{info::TorrentInfo, source::TorrentSource};
 
 /// A parsed magnet URI.
 pub struct ParsedMagnet {

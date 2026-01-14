@@ -2,8 +2,10 @@
 
 use async_trait::async_trait;
 
-use crate::error::BitTorrentError;
-use crate::types::{InfoHash, PeerAddr};
+use crate::{
+    BitTorrentError,
+    types::{InfoHash, PeerAddr},
+};
 
 /// A trait for types that can provide torrent information and peers.
 ///

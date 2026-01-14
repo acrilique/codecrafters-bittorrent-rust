@@ -1,6 +1,6 @@
 //! BitTorrent peer wire protocol messages.
 
-use crate::error::BitTorrentError;
+use crate::BitTorrentError;
 
 /// Peer message type identifiers.
 #[repr(u8)]

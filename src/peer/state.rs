@@ -1,6 +1,6 @@
 //! Peer protocol state tracking.
 
-use crate::types::Bitfield;
+use crate::Bitfield;
 
 /// Tracks the protocol state between us and a peer.
 ///

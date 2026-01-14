@@ -1,7 +1,9 @@
 //! Peer session management and communication.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -9,12 +11,12 @@ use tokio::{
     time::timeout,
 };
 
-use crate::bencode::{BencodeValue, decode_bencode, encode_bencode};
-use crate::error::BitTorrentError;
-use crate::types::{Bitfield, InfoHash, PeerAddr, PeerId};
+use crate::{
+    BitTorrentError, Bitfield, InfoHash, PeerAddr, PeerId,
+    bencode::{BencodeValue, decode_bencode, encode_bencode},
+};
 
-use super::message::PeerMessage;
-use super::state::PeerState;
+use super::{message::PeerMessage, state::PeerState};
 
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
@@ -578,9 +580,12 @@ impl PeerSession {
     pub async fn extension_handshake(
         &mut self,
     ) -> Result<ExtensionHandshakeResult, BitTorrentError> {
-        timeout(EXTENSION_HANDSHAKE_TIMEOUT, self.extension_handshake_inner())
-            .await
-            .map_err(|_| BitTorrentError::Timeout("extension handshake".to_string()))?
+        timeout(
+            EXTENSION_HANDSHAKE_TIMEOUT,
+            self.extension_handshake_inner(),
+        )
+        .await
+        .map_err(|_| BitTorrentError::Timeout("extension handshake".to_string()))?
     }
 
     /// Inner implementation of extension_handshake without timeout wrapper.

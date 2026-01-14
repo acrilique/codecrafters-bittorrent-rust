@@ -7,9 +7,13 @@
 //! - [`TorrentInfo`] - Parsed info dictionary
 
 mod file;
+mod info;
 mod magnet;
 mod source;
+mod writer;
 
-pub use file::{ParsedTorrent, TorrentInfo, calculate_piece_length, verify_piece_hash};
+pub use file::ParsedTorrent;
+pub use info::TorrentInfo;
 pub use magnet::{MagnetMetadataResult, ParsedMagnet};
 pub use source::TorrentSource;
+pub use writer::StreamingFileWriter;
