@@ -1,4 +1,8 @@
 //! Download coordination and multi-peer management.
+//!
+//! Implements piece selection strategies from the BitTorrent economics paper:
+//! - **Rarest First**: Prioritize pieces that fewest peers have
+//! - **Availability Check**: Only assign pieces to workers that have them
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
@@ -8,7 +12,7 @@ use tokio::sync::{Mutex, mpsc};
 use crate::error::BitTorrentError;
 use crate::peer::PeerSession;
 use crate::torrent::{ParsedTorrent, TorrentInfo, calculate_piece_length};
-use crate::types::{InfoHash, PeerAddr};
+use crate::types::{Bitfield, InfoHash, PeerAddr};
 
 /// Shared context for all peer workers (immutable data).
 pub struct SharedDownloadContext {
@@ -59,64 +63,165 @@ impl SharedDownloadContext {
 
     /// Downloads all pieces using the provided peers.
     /// Returns the assembled file data.
+    ///
+    /// Uses "rarest first" piece selection and only assigns pieces to workers
+    /// that have them according to their reported bitfield.
     pub async fn download_all(
         self: Arc<Self>,
         peers: Vec<PeerAddr>,
     ) -> Result<Vec<u8>, BitTorrentError> {
         let num_pieces = self.num_pieces;
 
+        // Channels for coordination
         let (retry_tx, mut retry_rx) = mpsc::channel::<u32>(num_pieces);
-        let (done_tx, mut done_rx) = mpsc::channel::<()>(num_pieces);
+        let (done_tx, mut done_rx) = mpsc::channel::<u32>(num_pieces); // Now sends piece_index
+        let (bitfield_tx, mut bitfield_rx) = mpsc::channel::<(usize, Bitfield)>(peers.len());
 
-        let (worker_txs, handles) =
-            Self::spawn_peer_workers(peers, Arc::clone(&self), retry_tx.clone(), done_tx.clone());
+        let (worker_txs, handles) = Self::spawn_peer_workers(
+            peers,
+            Arc::clone(&self),
+            retry_tx.clone(),
+            done_tx.clone(),
+            bitfield_tx,
+        );
 
         // Drop the original senders so channels close when all workers are done
         drop(retry_tx);
         drop(done_tx);
 
-        // Distribute work to peers in round-robin fashion
+        // Distribute work to peers using rarest-first strategy
         let total_length = self.total_length;
+        let num_workers = worker_txs.len();
+        
         let distributor_handle = tokio::spawn(async move {
-            let num_workers = worker_txs.len();
             if num_workers == 0 {
                 return Err("No workers available to distribute pieces".to_string());
             }
 
-            let mut worker_idx = 0;
-            let mut pending_pieces: std::collections::VecDeque<u32> =
-                (0..num_pieces as u32).collect();
-
-            // Track completion and handle retries
+            // Track which pieces each worker has (worker_id -> bitfield)
+            let mut worker_bitfields: HashMap<usize, Bitfield> = HashMap::new();
+            
+            // Track piece rarity (piece_index -> count of workers that have it)
+            let mut piece_availability: Vec<usize> = vec![0; num_pieces];
+            
+            // All pieces we need to download, will be sorted by rarity
+            let mut pending_pieces: Vec<u32> = (0..num_pieces as u32).collect();
+            
+            // Pieces currently assigned to workers (to avoid double-assignment)
+            let mut in_flight: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            
+            // Track completion
             let mut completed_count = 0;
             let mut consecutive_failures = 0;
             const MAX_CONSECUTIVE_FAILURES: usize = 500;
             
-            // Progress and speed tracking
+            // Progress tracking
             let download_start = std::time::Instant::now();
             let mut last_progress_report = std::time::Instant::now();
             let mut last_progress_count = 0usize;
             let progress_interval = std::time::Duration::from_secs(5);
+            
+            // Endgame mode: when all pieces have been requested (none pending),
+            // broadcast remaining in-flight pieces to all workers to finish faster.
+            // See: https://wiki.theory.org/BitTorrentSpecification#End_Game
+            let mut endgame_mode = false;
+            
+            // Wait briefly for workers to report their bitfields
+            let bitfield_wait = tokio::time::sleep(std::time::Duration::from_millis(500));
+            tokio::pin!(bitfield_wait);
+            let mut initial_bitfields_collected = false;
 
             while completed_count < num_pieces {
-                // Try to assign pending pieces to workers
-                while let Some(&piece_index) = pending_pieces.front() {
-                    let (next_idx, success) =
-                        Self::try_assign_piece(piece_index, &worker_txs, worker_idx).await;
-                    worker_idx = next_idx;
-                    if success {
-                        pending_pieces.pop_front();
-                        consecutive_failures = 0;
+                // Collect any new bitfield reports from workers
+                loop {
+                    let recv_result = if !initial_bitfields_collected {
+                        // During initial wait, use select to also respect the timeout
+                        tokio::select! {
+                            biased;
+                            result = bitfield_rx.recv() => result,
+                            () = &mut bitfield_wait => {
+                                initial_bitfields_collected = true;
+                                // Sort pieces by rarity (rarest first)
+                                pending_pieces.sort_by_key(|&p| std::cmp::Reverse(piece_availability[p as usize]));
+                                if !worker_bitfields.is_empty() {
+                                    eprintln!("Collected bitfields from {} workers, using rarest-first selection", worker_bitfields.len());
+                                }
+                                None
+                            }
+                        }
                     } else {
-                        // No workers available right now, break and wait for events
-                        break;
+                        bitfield_rx.try_recv().ok()
+                    };
+                    
+                    match recv_result {
+                        Some((worker_id, bitfield)) => {
+                            // Update availability counts
+                            for piece_idx in 0..num_pieces {
+                                if bitfield.has_piece(piece_idx as u32) {
+                                    piece_availability[piece_idx] += 1;
+                                }
+                            }
+                            worker_bitfields.insert(worker_id, bitfield);
+                        }
+                        None => break,
+                    }
+                }
+                
+                // Check if we should enter endgame mode:
+                // Enter when all pieces have been requested (pending is empty, all in-flight)
+                if !endgame_mode && pending_pieces.is_empty() && !in_flight.is_empty() {
+                    endgame_mode = true;
+                    eprintln!("Entering endgame mode with {} pieces in-flight", in_flight.len());
+                }
+                
+                if endgame_mode {
+                    // In endgame mode: broadcast all in-flight pieces to ALL workers
+                    // Workers will skip pieces that are already completed
+                    let all_remaining: Vec<u32> = in_flight.iter().copied().collect();
+                    
+                    for &piece_index in &all_remaining {
+                        // Try to send to all workers (not just capable ones)
+                        for tx in &worker_txs {
+                            let _ = tx.try_send(piece_index);
+                        }
+                    }
+                    // Move all pending to in_flight since they're now being worked on
+                    for piece in pending_pieces.drain(..) {
+                        in_flight.insert(piece);
+                    }
+                } else {
+                    // Normal mode: assign pending pieces to workers that have them (rarest first)
+                    let mut assigned_indices = Vec::new();
+                    for (pending_idx, &piece_index) in pending_pieces.iter().enumerate() {
+                        if in_flight.contains(&piece_index) {
+                            continue;
+                        }
+                        
+                        // Find a worker that has this piece
+                        if let Some(assigned) = Self::try_assign_piece_to_capable_worker(
+                            piece_index,
+                            &worker_txs,
+                            &worker_bitfields,
+                        ).await {
+                            if assigned {
+                                in_flight.insert(piece_index);
+                                assigned_indices.push(pending_idx);
+                                consecutive_failures = 0;
+                            }
+                        }
+                    }
+                    
+                    // Remove assigned pieces from pending (in reverse to preserve indices)
+                    for idx in assigned_indices.into_iter().rev() {
+                        pending_pieces.remove(idx);
                     }
                 }
 
-                // Wait for completion or retry events
+                // Wait for completion, retry, or bitfield events
                 tokio::select! {
-                    Some(()) = done_rx.recv() => {
+                    Some(completed_piece) = done_rx.recv() => {
                         completed_count += 1;
+                        in_flight.remove(&completed_piece);
                         consecutive_failures = 0;
                         
                         // Report progress periodically
@@ -152,26 +257,47 @@ impl SharedDownloadContext {
                         }
                     }
                     Some(piece_index) = retry_rx.recv() => {
-                        // Add back to pending queue
-                        pending_pieces.push_back(piece_index);
-                        consecutive_failures += 1;
-                        
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                            return Err(format!(
-                                "Too many consecutive failures ({}) - likely all peers are unavailable",
-                                consecutive_failures
-                            ));
+                        if endgame_mode {
+                            // In endgame, piece stays in in_flight and will be re-broadcast
+                            // Don't count as failure since other workers are also trying
+                        } else {
+                            // Remove from in-flight and add back to pending
+                            in_flight.remove(&piece_index);
+                            pending_pieces.push(piece_index);
+                            // Re-sort by rarity
+                            pending_pieces.sort_by_key(|&p| std::cmp::Reverse(piece_availability[p as usize]));
+                            consecutive_failures += 1;
+                            
+                            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                                return Err(format!(
+                                    "Too many consecutive failures ({}) - likely all peers are unavailable",
+                                    consecutive_failures
+                                ));
+                            }
                         }
+                    }
+                    Some((worker_id, bitfield)) = bitfield_rx.recv() => {
+                        // Update availability counts for new/reconnected worker
+                        for piece_idx in 0..num_pieces {
+                            if bitfield.has_piece(piece_idx as u32) {
+                                piece_availability[piece_idx] += 1;
+                            }
+                        }
+                        worker_bitfields.insert(worker_id, bitfield);
+                        // Re-sort pending pieces by new rarity
+                        pending_pieces.sort_by_key(|&p| std::cmp::Reverse(piece_availability[p as usize]));
                     }
                     else => {
                         // All channels closed - check if we're done
                         if completed_count >= num_pieces {
                             break;
                         }
-                        if !pending_pieces.is_empty() {
+                        if !pending_pieces.is_empty() || !in_flight.is_empty() {
                             return Err(format!(
-                                "All workers died with {} pieces remaining",
-                                pending_pieces.len()
+                                "All workers died with {} pieces remaining ({} pending, {} in-flight)",
+                                pending_pieces.len() + in_flight.len(),
+                                pending_pieces.len(),
+                                in_flight.len()
                             ));
                         }
                         break;
@@ -190,10 +316,11 @@ impl SharedDownloadContext {
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
 
+        // Give workers a short time to finish gracefully, then abandon stragglers
+        // (they may be stuck on slow/dead peer connections)
+        let worker_shutdown_timeout = Duration::from_secs(2);
         for handle in handles {
-            if let Err(e) = handle.await {
-                eprintln!("Worker error: {}", e);
-            }
+            let _ = tokio::time::timeout(worker_shutdown_timeout, handle).await;
         }
 
         // Propagate distributor error before attempting assembly
@@ -208,22 +335,50 @@ impl SharedDownloadContext {
         Self::assemble_pieces(&completed, self.num_pieces, self.total_length)
     }
 
-    /// Try to assign a piece to any available worker in round-robin fashion.
-    /// Returns the next worker index to try and whether assignment succeeded.
-    async fn try_assign_piece(
+    /// Try to assign a piece to a worker that has it.
+    /// Returns Some(true) if assigned, Some(false) if no capable worker could accept it,
+    /// None if no workers have this piece at all.
+    async fn try_assign_piece_to_capable_worker(
         piece_index: u32,
         worker_txs: &[mpsc::Sender<u32>],
-        start_idx: usize,
-    ) -> (usize, bool) {
-        let num_workers = worker_txs.len();
-        let mut idx = start_idx;
-        for _ in 0..num_workers {
-            if worker_txs[idx].send(piece_index).await.is_ok() {
-                return ((idx + 1) % num_workers, true);
+        worker_bitfields: &HashMap<usize, Bitfield>,
+    ) -> Option<bool> {
+        // If we have no bitfield info yet, fall back to trying all workers
+        if worker_bitfields.is_empty() {
+            for tx in worker_txs {
+                if tx.try_send(piece_index).is_ok() {
+                    return Some(true);
+                }
             }
-            idx = (idx + 1) % num_workers;
+            return Some(false);
         }
-        (idx, false)
+        
+        // Find workers that have this piece
+        let capable_workers: Vec<usize> = worker_bitfields
+            .iter()
+            .filter(|(_, bf)| bf.has_piece(piece_index))
+            .map(|(&id, _)| id)
+            .collect();
+        
+        if capable_workers.is_empty() {
+            // No known worker has this piece - try all workers as fallback
+            // (they might be seeds or have received the piece via Have messages)
+            for tx in worker_txs {
+                if tx.try_send(piece_index).is_ok() {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        
+        // Try to assign to a capable worker
+        for worker_id in capable_workers {
+            if worker_id < worker_txs.len() && worker_txs[worker_id].try_send(piece_index).is_ok() {
+                return Some(true);
+            }
+        }
+        
+        Some(false)
     }
 
     /// Spawns peer workers and returns their channel senders and join handles.
@@ -231,26 +386,30 @@ impl SharedDownloadContext {
         peers: Vec<PeerAddr>,
         shared: Arc<SharedDownloadContext>,
         retry_tx: mpsc::Sender<u32>,
-        done_tx: mpsc::Sender<()>,
+        done_tx: mpsc::Sender<u32>,
+        bitfield_tx: mpsc::Sender<(usize, Bitfield)>,
     ) -> (Vec<mpsc::Sender<u32>>, Vec<tokio::task::JoinHandle<()>>) {
         let mut worker_txs = Vec::new();
         let mut handles = Vec::new();
 
-        for peer_addr in peers {
+        for (worker_id, peer_addr) in peers.into_iter().enumerate() {
             let (work_tx, work_rx) = mpsc::channel::<u32>(32);
             worker_txs.push(work_tx);
 
             let shared = Arc::clone(&shared);
             let retry_tx = retry_tx.clone();
             let done_tx = done_tx.clone();
+            let bitfield_tx = bitfield_tx.clone();
 
             handles.push(tokio::spawn(async move {
                 peer_worker(PeerWorkerContext {
+                    worker_id,
                     peer_addr,
                     shared,
                     work_rx,
                     retry_tx,
                     done_tx,
+                    bitfield_tx,
                 })
                 .await
             }));
@@ -285,6 +444,8 @@ impl SharedDownloadContext {
 
 /// Context containing all the data needed by a peer worker.
 pub struct PeerWorkerContext {
+    /// Unique identifier for this worker.
+    pub worker_id: usize,
     /// The peer's address.
     pub peer_addr: PeerAddr,
     /// Shared download context.
@@ -293,8 +454,10 @@ pub struct PeerWorkerContext {
     pub work_rx: mpsc::Receiver<u32>,
     /// Channel to send failed pieces for retry.
     pub retry_tx: mpsc::Sender<u32>,
-    /// Channel to signal piece completion.
-    pub done_tx: mpsc::Sender<()>,
+    /// Channel to signal piece completion (sends the completed piece index).
+    pub done_tx: mpsc::Sender<u32>,
+    /// Channel to report peer's bitfield to the distributor.
+    pub bitfield_tx: mpsc::Sender<(usize, Bitfield)>,
 }
 
 /// Worker that downloads pieces from a single peer.
@@ -316,7 +479,18 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
         }
     };
 
+    // Report the peer's bitfield to the distributor for rarest-first selection
+    let peer_bitfield = session.state().bitfield.clone();
+    let _ = ctx.bitfield_tx.send((ctx.worker_id, peer_bitfield)).await;
+
     while let Some(piece_index) = ctx.work_rx.recv().await {
+        // Check if the peer actually has this piece
+        if !session.state().bitfield.has_piece(piece_index) {
+            // Peer doesn't have this piece, re-queue it for another worker
+            let _ = ctx.retry_tx.send(piece_index).await;
+            continue;
+        }
+        
         // Check if this piece was already completed by another worker
         {
             let completed = ctx.shared.completed_pieces.lock().await;
@@ -360,7 +534,7 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
                         completed.entry(piece_index)
                     {
                         e.insert(piece_data);
-                        let _ = ctx.done_tx.send(()).await;
+                        let _ = ctx.done_tx.send(piece_index).await;
                     }
                 } else {
                     // Hash mismatch, put piece back in queue
@@ -390,7 +564,12 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
                 )
                 .await
                 {
-                    Ok(s) => session = s,
+                    Ok(s) => {
+                        session = s;
+                        // Report updated bitfield after reconnection
+                        let peer_bitfield = session.state().bitfield.clone();
+                        let _ = ctx.bitfield_tx.send((ctx.worker_id, peer_bitfield)).await;
+                    }
                     Err(_) => {
                         // Can't reconnect, drain remaining work and re-queue before exiting
                         drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx).await;
