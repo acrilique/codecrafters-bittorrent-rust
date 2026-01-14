@@ -189,11 +189,10 @@ impl SharedDownloadContext {
                             let _ = tx.try_send(piece_index);
                         }
                     }
-                    // Move all pending to in_flight since they're now being worked on
-                    // This should be empty anyway in endgame mode so it's technically dead code
-                    for piece in pending_pieces.drain(..) {
-                        in_flight.insert(piece);
-                    }
+                    debug_assert!(
+                        pending_pieces.is_empty(),
+                        "pending_pieces should be empty in endgame mode"
+                    );
                 } else {
                     // Normal mode: assign pending pieces to workers that have them (rarest first)
                     let mut assigned_indices = Vec::new();
@@ -490,7 +489,7 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
         Err(e) => {
             eprintln!("Failed to connect to peer {}: {}", ctx.peer_addr, e);
             // Drain channel and re-queue all pieces before exiting
-            drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx).await;
+            drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx);
             return;
         }
     };
@@ -586,7 +585,7 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
                     }
                     Err(_) => {
                         // Can't reconnect, drain remaining work and re-queue before exiting
-                        drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx).await;
+                        drain_and_requeue(&mut ctx.work_rx, &ctx.retry_tx);
                         return;
                     }
                 }
@@ -596,8 +595,8 @@ pub async fn peer_worker(mut ctx: PeerWorkerContext) {
 }
 
 /// Drains all pending pieces from a worker's channel and re-queues them for retry.
-async fn drain_and_requeue(work_rx: &mut mpsc::Receiver<u32>, retry_tx: &mpsc::Sender<u32>) {
+fn drain_and_requeue(work_rx: &mut mpsc::Receiver<u32>, retry_tx: &mpsc::Sender<u32>) {
     while let Ok(piece_index) = work_rx.try_recv() {
-        let _ = retry_tx.send(piece_index).await;
+        let _ = retry_tx.try_send(piece_index);
     }
 }

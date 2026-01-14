@@ -93,8 +93,8 @@ impl ParsedMagnet {
 
     /// Connects to a peer that supports extensions and performs the handshake.
     /// Tries multiple peers until one works.
-    /// Returns the session, handshake response, and whether the peer supports extensions.
-    pub async fn connect_peer(&self) -> Result<(PeerSession, [u8; 68], bool), BitTorrentError> {
+    /// Returns the session and handshake response.
+    pub async fn connect_peer(&self) -> Result<(PeerSession, [u8; 68]), BitTorrentError> {
         let peers = self.get_peers().await?;
         if peers.is_empty() {
             return Err(BitTorrentError::NoPeers);
@@ -112,7 +112,7 @@ impl ParsedMagnet {
                     let supports_extensions = (reserved_bytes[5] & 0x10) != 0;
 
                     if supports_extensions {
-                        return Ok((session, response, true));
+                        return Ok((session, response));
                     } else {
                         last_error = Some(BitTorrentError::NoExtensionSupport);
                         continue;

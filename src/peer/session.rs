@@ -188,15 +188,6 @@ impl PeerSession {
                 let received = session.read_message_and_update_state().await?;
                 match received {
                     PeerMessage::Bitfield { .. } => break Ok::<_, BitTorrentError>(()),
-                    PeerMessage::Have { .. } => continue,
-                    PeerMessage::Choke => {
-                        session.state.on_peer_choke();
-                        continue;
-                    }
-                    PeerMessage::Unchoke => {
-                        session.state.on_peer_unchoke();
-                        continue;
-                    }
                     _ => continue,
                 }
             }
@@ -283,7 +274,7 @@ impl PeerSession {
     /// various messages that may arrive before the Unchoke (Bitfield, Have, etc.).
     ///
     /// # Arguments
-    /// * `timeout_duration` - How long to wait for Unchoke before timing out
+    /// * `timeout_duration` - Per-message read timeout (not total wait time)
     /// * `max_attempts` - Maximum number of non-Unchoke messages to tolerate
     ///
     /// # Returns
@@ -409,6 +400,8 @@ impl PeerSession {
         piece_index: u32,
         piece_length: u32,
     ) -> Result<Vec<u8>, BitTorrentError> {
+        // Timeout for waiting for unchoke after being choked
+        const UNCHOKE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
         // Timeout for receiving each block (generous to handle slow peers)
         const BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -493,7 +486,7 @@ impl PeerSession {
                             }
                         }
                     };
-                    match timeout(Duration::from_secs(10), unchoke_wait).await {
+                    match timeout(UNCHOKE_WAIT_TIMEOUT, unchoke_wait).await {
                         Ok(Ok(())) => {}                                   // Successfully received unchoke
                         Ok(Err(e)) => return Err(e),                       // Inner error (IO, etc.)
                         Err(_) => return Err(BitTorrentError::PeerChoked), // Timeout

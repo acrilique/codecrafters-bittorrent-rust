@@ -245,17 +245,13 @@ fn handle_magnet_parse(uri: String) -> Result<(), BitTorrentError> {
 
 async fn handle_magnet_handshake(uri: String) -> Result<(), BitTorrentError> {
     let parsed_magnet = ParsedMagnet::parse(&uri)?;
-    let (mut session, _response, supports_extensions) = parsed_magnet.connect_peer().await?;
+    let (mut session, _response) = parsed_magnet.connect_peer().await?;
 
-    if supports_extensions {
-        let ext_result = session.extension_handshake().await?;
+    let ext_result = session.extension_handshake().await?;
 
-        println!("Peer ID: {}", session.peer_id());
-        if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
-            println!("Peer Metadata Extension ID: {}", ut_metadata_id);
-        }
-    } else {
-        println!("Peer ID: {}", session.peer_id());
+    println!("Peer ID: {}", session.peer_id());
+    if let Some(ut_metadata_id) = ext_result.ut_metadata_id {
+        println!("Peer Metadata Extension ID: {}", ut_metadata_id);
     }
 
     Ok(())
@@ -337,16 +333,16 @@ async fn handle_magnet_download(
     output: Option<PathBuf>,
     uri: String,
 ) -> Result<(), BitTorrentError> {
-    let parsed_magnet = ParsedMagnet::parse(&uri)?;
-    let info_hash = *parsed_magnet.info_hash_ref();
-
     let MagnetMetadataResult {
         session: _,
         info,
         parsed_magnet,
     } = ParsedMagnet::parse(&uri)?.fetch_metadata().await?;
 
-    let shared = Arc::new(SharedDownloadContext::from_info(&info, info_hash));
+    let shared = Arc::new(SharedDownloadContext::from_info(
+        &info,
+        *parsed_magnet.info_hash_ref(),
+    ));
     let peers = parsed_magnet.get_peers().await?;
 
     let full_data = shared.download_all(peers).await?;
