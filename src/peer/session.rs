@@ -19,7 +19,7 @@ use super::state::PeerState;
 /// Block size for piece downloads (16 KiB)
 pub const BLOCK_SIZE: u32 = 16384;
 /// Number of concurrent requests to pipeline (higher = better throughput, but more memory)
-pub const PIPELINE_SIZE: usize = 15;
+pub const PIPELINE_SIZE: usize = 5;
 /// Maximum peer message length to prevent malicious allocations (1 MiB)
 const MAX_MSG_LEN: usize = 1 << 20;
 
@@ -27,6 +27,22 @@ const MAX_MSG_LEN: usize = 1 << 20;
 const EXTENSION_MESSAGE_ID: u8 = 20;
 /// Extension handshake ID (always 0)
 const EXTENSION_HANDSHAKE_ID: u8 = 0;
+
+// ─── Timeout constants ───────────────────────────────────────────────────────
+/// Timeout for establishing a TCP connection to a peer
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for the BitTorrent handshake (write and read)
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for waiting for the initial bitfield message
+const BITFIELD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for waiting for the unchoke message after sending interested
+const UNCHOKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for reading a single message from the stream
+const MESSAGE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for the entire extension handshake process
+const EXTENSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for receiving a metadata piece response
+const METADATA_RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Result of an extension handshake with a peer.
 #[derive(Debug)]
@@ -87,9 +103,6 @@ impl PeerSessionBuilder {
         self,
         peer_addr: &PeerAddr,
     ) -> Result<(PeerSession, [u8; 68]), BitTorrentError> {
-        const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
         let info_hash = self
             .info_hash
             .ok_or_else(|| BitTorrentError::Protocol("info_hash is required".to_string()))?;
@@ -177,9 +190,6 @@ impl PeerSession {
         info_hash: &InfoHash,
         num_pieces: usize,
     ) -> Result<Self, BitTorrentError> {
-        const BITFIELD_TIMEOUT: Duration = Duration::from_secs(10);
-        const UNCHOKE_TIMEOUT: Duration = Duration::from_secs(10);
-
         let (mut session, _response) = Self::connect(peer_addr, info_hash, num_pieces).await?;
 
         // Wait for Bitfield message, skipping keep-alives and other messages
@@ -521,9 +531,12 @@ impl PeerSession {
 
     /// Reads a raw message from the stream (length prefix + payload).
     /// Returns None for keep-alive messages.
+    /// Uses MESSAGE_READ_TIMEOUT for each read operation.
     pub async fn read_raw_message(&mut self) -> Result<Option<Vec<u8>>, BitTorrentError> {
         let mut len_buf = [0u8; 4];
-        self.stream.read_exact(&mut len_buf).await?;
+        timeout(MESSAGE_READ_TIMEOUT, self.stream.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| BitTorrentError::Timeout("reading message length".to_string()))??;
         let msg_len = u32::from_be_bytes(len_buf) as usize;
 
         if msg_len == 0 {
@@ -538,7 +551,9 @@ impl PeerSession {
         }
 
         let mut buf = vec![0u8; msg_len];
-        self.stream.read_exact(&mut buf).await?;
+        timeout(MESSAGE_READ_TIMEOUT, self.stream.read_exact(&mut buf))
+            .await
+            .map_err(|_| BitTorrentError::Timeout("reading message payload".to_string()))??;
         Ok(Some(buf))
     }
 
@@ -559,7 +574,17 @@ impl PeerSession {
 
     /// Performs the extension handshake (BEP 10).
     /// Returns the peer's extension capabilities.
+    /// Uses EXTENSION_HANDSHAKE_TIMEOUT for the entire operation.
     pub async fn extension_handshake(
+        &mut self,
+    ) -> Result<ExtensionHandshakeResult, BitTorrentError> {
+        timeout(EXTENSION_HANDSHAKE_TIMEOUT, self.extension_handshake_inner())
+            .await
+            .map_err(|_| BitTorrentError::Timeout("extension handshake".to_string()))?
+    }
+
+    /// Inner implementation of extension_handshake without timeout wrapper.
+    async fn extension_handshake_inner(
         &mut self,
     ) -> Result<ExtensionHandshakeResult, BitTorrentError> {
         // Build extension handshake payload: {"m": {"ut_metadata": 1}}
@@ -638,7 +663,15 @@ impl PeerSession {
 
     /// Receives a metadata data message and returns the piece index and raw metadata bytes.
     /// The caller should validate the hash and parse the info dictionary.
+    /// Uses METADATA_RECEIVE_TIMEOUT for the entire operation.
     pub async fn receive_metadata(&mut self) -> Result<(u32, Vec<u8>), BitTorrentError> {
+        timeout(METADATA_RECEIVE_TIMEOUT, self.receive_metadata_inner())
+            .await
+            .map_err(|_| BitTorrentError::Timeout("receiving metadata".to_string()))?
+    }
+
+    /// Inner implementation of receive_metadata without timeout wrapper.
+    async fn receive_metadata_inner(&mut self) -> Result<(u32, Vec<u8>), BitTorrentError> {
         // Our metadata extension ID is always 1 (as we sent in the extension handshake)
         const OUR_METADATA_ID: u8 = 1;
 

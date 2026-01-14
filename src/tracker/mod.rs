@@ -70,19 +70,35 @@ pub async fn get_peers_from_tracker(
                                 continue;
                             }
 
+                            let mut peer_list = Vec::new();
+
+                            // Check for IPv4 peers (compact format: 6 bytes per peer)
                             if let Some(BencodeValue::ByteString(peers)) =
                                 dict.get(b"peers".as_slice())
                             {
-                                let mut peer_list = Vec::new();
                                 for chunk in peers.chunks(6) {
                                     if let Ok(addr) = PeerAddr::from_compact(chunk) {
                                         peer_list.push(addr);
                                     }
                                 }
+                            }
+
+                            // Check for IPv6 peers (compact format: 18 bytes per peer)
+                            if let Some(BencodeValue::ByteString(peers6)) =
+                                dict.get(b"peers6".as_slice())
+                            {
+                                for chunk in peers6.chunks(18) {
+                                    if let Ok(addr) = PeerAddr::from_compact_v6(chunk) {
+                                        peer_list.push(addr);
+                                    }
+                                }
+                            }
+
+                            if !peer_list.is_empty() {
                                 return Ok(peer_list);
                             } else {
                                 last_error = Some(BitTorrentError::Tracker(
-                                    "Tracker response missing 'peers' field".to_string(),
+                                    "Tracker response missing 'peers' and 'peers6' fields".to_string(),
                                 ));
                             }
                         }

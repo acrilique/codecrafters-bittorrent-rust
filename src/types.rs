@@ -159,6 +159,19 @@ impl PeerAddr {
         let port = u16::from_be_bytes([bytes[4], bytes[5]]);
         Ok(Self(SocketAddr::from((ip, port))))
     }
+
+    /// Creates a PeerAddr from compact 18-byte IPv6 representation (16 bytes IP + 2 bytes port).
+    pub fn from_compact_v6(bytes: &[u8]) -> Result<Self, BitTorrentError> {
+        if bytes.len() < 18 {
+            return Err(BitTorrentError::Protocol(
+                "compact IPv6 peer address must be 18 bytes".to_string(),
+            ));
+        }
+        let ip_bytes: [u8; 16] = bytes[0..16].try_into().unwrap();
+        let ip = std::net::Ipv6Addr::from(ip_bytes);
+        let port = u16::from_be_bytes([bytes[16], bytes[17]]);
+        Ok(Self(SocketAddr::from((ip, port))))
+    }
 }
 
 impl fmt::Display for PeerAddr {
